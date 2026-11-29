@@ -65,10 +65,10 @@ function packedPaths(): string[] {
 describe("release packaging and live acceptance workflow", () => {
   test("publishes a matching stable package changelog heading", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-    assert.equal(manifest.version, "2026.1121.1");
+    assert.equal(manifest.version, "2026.1129.1");
     assert.ok(manifest.files.includes("CHANGELOG.md"));
     const changelog = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
-    assert.match(changelog, /^## \[2026\.1121\.1\]$/m);
+    assert.equal(changelog.match(/^## \[([^\]]+)\]$/m)?.[1], manifest.version);
     assert.doesNotMatch(changelog, /^## 미출시$/m);
   });
 
@@ -157,10 +157,10 @@ describe("release packaging and live acceptance workflow", () => {
     );
   });
 
-  test("CI selects exact eight-package graphs for the locked 1.5.1 and compatibility 1.6.0 lanes", () => {
+  test("CI selects exact eight-package graphs for the locked 1.5.1 and compatibility 1.7.0 lanes", () => {
     const names = ["agent-core", "ai", "codemode", "coding-agent", "mcp", "schema", "telemetry", "tui"].map((name) => `@earendil-works/pi-${name}`);
     const lockedGraph = Object.fromEntries(names.map((name) => [name, "1.5.1"]));
-    const compatibilityGraph = Object.fromEntries(names.map((name) => [name, "1.6.0"]));
+    const compatibilityGraph = Object.fromEntries(names.map((name) => [name, "1.7.0"]));
     assert.deepEqual(EXPECTED_PI_GRAPH, lockedGraph, "isolated verification must use the locked CI graph");
 
     const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
@@ -168,7 +168,7 @@ describe("release packaging and live acceptance workflow", () => {
     assert.equal(cells.length, 8);
     for (const [lane, selector, expectedGraph] of [
       ["locked baseline", '""', lockedGraph],
-      ["current compatibility", "1.6.0", compatibilityGraph],
+      ["current compatibility", "1.7.0", compatibilityGraph],
     ] as const) {
       const stages = cells.filter(([, name]) => name === lane);
       assert.deepEqual(stages.map(([, , stage]) => stage).sort(), ["core", "phase0", "reaper", "sessionTail"], lane);
@@ -191,7 +191,7 @@ describe("release packaging and live acceptance workflow", () => {
 
   test("CI compatibility install removes obsolete chord/client/protocol development entries", () => {
     const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
-    const graph = workflow.match(/^ +pi-version: 1\.6\.0\n +pi-graph: '([^']+)'$/m)?.[1];
+    const graph = workflow.match(/^ +- lane: current compatibility\n +stage: \S+\n +bun-version: \S+\n +pi-version: \S+\n +pi-graph: '([^']+)'$/m)?.[1];
     const script = workflow.match(/          bun -e '\n([\s\S]*?)\n          '/)?.[1];
     assert.ok(graph && script, "CI compatibility graph and install script must be present");
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-install-"));

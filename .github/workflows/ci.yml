@@ -48,23 +48,23 @@ jobs:
           - lane: current compatibility
             stage: core
             bun-version: latest
-            pi-version: 1.7.0
-            pi-graph: '{"@earendil-works/pi-agent-core":"1.7.0","@earendil-works/pi-ai":"1.7.0","@earendil-works/pi-codemode":"1.7.0","@earendil-works/pi-coding-agent":"1.7.0","@earendil-works/pi-mcp":"1.7.0","@earendil-works/pi-schema":"1.7.0","@earendil-works/pi-telemetry":"1.7.0","@earendil-works/pi-tui":"1.7.0"}'
+            pi-version: 1.8.0
+            pi-graph: '{"@earendil-works/pi-agent-core":"1.8.0","@earendil-works/pi-ai":"1.8.0","@earendil-works/pi-codemode":"1.8.0","@earendil-works/pi-coding-agent":"1.8.0","@earendil-works/pi-mcp":"1.8.0","@earendil-works/pi-schema":"1.8.0","@earendil-works/pi-telemetry":"1.8.0","@earendil-works/pi-tui":"1.8.0"}'
           - lane: current compatibility
             stage: phase0
             bun-version: latest
-            pi-version: 1.7.0
-            pi-graph: '{"@earendil-works/pi-agent-core":"1.7.0","@earendil-works/pi-ai":"1.7.0","@earendil-works/pi-codemode":"1.7.0","@earendil-works/pi-coding-agent":"1.7.0","@earendil-works/pi-mcp":"1.7.0","@earendil-works/pi-schema":"1.7.0","@earendil-works/pi-telemetry":"1.7.0","@earendil-works/pi-tui":"1.7.0"}'
+            pi-version: 1.8.0
+            pi-graph: '{"@earendil-works/pi-agent-core":"1.8.0","@earendil-works/pi-ai":"1.8.0","@earendil-works/pi-codemode":"1.8.0","@earendil-works/pi-coding-agent":"1.8.0","@earendil-works/pi-mcp":"1.8.0","@earendil-works/pi-schema":"1.8.0","@earendil-works/pi-telemetry":"1.8.0","@earendil-works/pi-tui":"1.8.0"}'
           - lane: current compatibility
             stage: reaper
             bun-version: latest
-            pi-version: 1.7.0
-            pi-graph: '{"@earendil-works/pi-agent-core":"1.7.0","@earendil-works/pi-ai":"1.7.0","@earendil-works/pi-codemode":"1.7.0","@earendil-works/pi-coding-agent":"1.7.0","@earendil-works/pi-mcp":"1.7.0","@earendil-works/pi-schema":"1.7.0","@earendil-works/pi-telemetry":"1.7.0","@earendil-works/pi-tui":"1.7.0"}'
+            pi-version: 1.8.0
+            pi-graph: '{"@earendil-works/pi-agent-core":"1.8.0","@earendil-works/pi-ai":"1.8.0","@earendil-works/pi-codemode":"1.8.0","@earendil-works/pi-coding-agent":"1.8.0","@earendil-works/pi-mcp":"1.8.0","@earendil-works/pi-schema":"1.8.0","@earendil-works/pi-telemetry":"1.8.0","@earendil-works/pi-tui":"1.8.0"}'
           - lane: current compatibility
             stage: sessionTail
             bun-version: latest
-            pi-version: 1.7.0
-            pi-graph: '{"@earendil-works/pi-agent-core":"1.7.0","@earendil-works/pi-ai":"1.7.0","@earendil-works/pi-codemode":"1.7.0","@earendil-works/pi-coding-agent":"1.7.0","@earendil-works/pi-mcp":"1.7.0","@earendil-works/pi-schema":"1.7.0","@earendil-works/pi-telemetry":"1.7.0","@earendil-works/pi-tui":"1.7.0"}'
+            pi-version: 1.8.0
+            pi-graph: '{"@earendil-works/pi-agent-core":"1.8.0","@earendil-works/pi-ai":"1.8.0","@earendil-works/pi-codemode":"1.8.0","@earendil-works/pi-coding-agent":"1.8.0","@earendil-works/pi-mcp":"1.8.0","@earendil-works/pi-schema":"1.8.0","@earendil-works/pi-telemetry":"1.8.0","@earendil-works/pi-tui":"1.8.0"}'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

@@ -47,7 +47,7 @@ import { buildForkBranchSourceJsonl } from "./src/core/fork-session.js";
 import { SubagentOutputSchema, withSubagentStructuredContent } from "./src/core/structured-result.js";
 import { parseHerdrEnvironment } from "./src/core/herdr-environment.js";
 import { resolveInteractiveTerminalMode } from "./src/runtime/interactive-pane.js";
-import { resolveHerdrCoreSource } from "./src/runtime/herdr-core.mjs";
+import { coreTreeStatus, resolveHerdrCoreSource } from "./src/runtime/herdr-core.mjs";
 import { probeHerdrReadiness } from "./src/runtime/herdr.js";
 import { ParentReportAdmission, registerParentReportHooks, PARENT_REPORT_CUSTOM_TYPE } from "./src/runtime/parent-report.js";
 import { createParentReportRenderer } from "./src/ui/parent-report-render.js";
@@ -59,6 +59,8 @@ import { durationText } from "./src/core/ui-presentation.js";
 import { oneLine } from "./src/ui/native-ui.js";
 import { renderCall, renderResult } from "./src/ui/render.js";
 import { InlinePresentationRegistry } from "./src/ui/inline-presentation.js";
+import { showScreenPreview } from "./src/ui/screen-preview.js";
+import { ExecutionTree } from "./src/ui/execution-tree.js";
 import { InlinePresentationWidget } from "./src/ui/inline-presentation-widget.js";
 import { createBackgroundResultRenderer } from "./src/ui/background-result.js";
 import {
@@ -73,7 +75,7 @@ import { formatBackgroundResultSelectionNotice, selectRetainedBackgroundResult, 
 import { formatBoundedForegroundEnvelope, formatBoundedForegroundResultRecordEnvelope, formatBoundedForegroundResultSummary, formatBoundedForegroundThrownError } from "./src/core/foreground-output.js";
 import { emptyAccountingUsage, finalizeForegroundUsage, type AccountingUsage } from "./src/core/accounting-usage.js";
 import { applySessionProjectTrustOverride, getConfigDir, getSessionProjectTrustOverride, isTrustedProjectAgentsDirWithSessionOverrides, resolveSessionProjectTrust } from "./src/core/project-trust.js";
-import { collectManagedOverriddenBuiltinTools, beginInteractiveShutdownForSession, focusInteractiveRun, forkSourceReconciliationFailureDiagnostic, getInteractiveShutdownGenerationForTest, inspectInteractiveRunForUx, keepInteractiveRun, listActiveInteractiveRunIds, listInteractiveRunUxSnapshots, mapConcurrent, promoteInteractiveRun, resetInteractiveShutdownForSession, resolveManagedChildPolicy, runAgent, shutdownActiveInteractiveRuns, startStaleInteractiveReaper, subscribeInteractiveRunChanges, type InteractiveRunUxSnapshot, type ReaperDiagnostic, type RunAgentOptions, type StaleInteractiveReaperHandle } from "./src/runtime/runner.js";
+import { collectManagedOverriddenBuiltinTools, beginInteractiveShutdownForSession, focusInteractiveRun, previewCoreRun, forkSourceReconciliationFailureDiagnostic, getInteractiveShutdownGenerationForTest, inspectInteractiveRunForUx, keepInteractiveRun, listActiveInteractiveRunIds, listInteractiveRunUxSnapshots, mapConcurrent, promoteInteractiveRun, resetInteractiveShutdownForSession, resolveManagedChildPolicy, runAgent, shutdownActiveInteractiveRuns, startStaleInteractiveReaper, subscribeInteractiveRunChanges, type InteractiveRunUxSnapshot, type ReaperDiagnostic, type RunAgentOptions, type StaleInteractiveReaperHandle } from "./src/runtime/runner.js";
 import { ProcessLocalScheduler, type SchedulerHandle } from "./src/runtime/process-local-scheduler.js";
 import { ForkSourceOwnershipManager } from "./src/runtime/fork-source-ownership.js";
 import {
@@ -722,6 +724,7 @@ export default function (pi: ExtensionAPI) {
   const parentReports = new ParentReportAdmission(pi);
   registerParentReportHooks(pi, parentReports);
   const uxRegistry = new SubagentUxRegistry({ recentLimit: 20 });
+  let tree = new ExecutionTree(currentDepth > 0);
   const reaperDiagnosticUx = new ReaperDiagnosticUx();
   let reaperDiagnosticGeneration = 0;
   const reportReaperDiagnostic = (expectedGeneration: number, diagnostic: ReaperDiagnostic, ctx: { hasUI: boolean; ui: { notify: (message: string, type: "warning" | "error") => void } }): void => {
@@ -743,6 +746,7 @@ export default function (pi: ExtensionAPI) {
       emit: (channel, payload) => pi.events.emit(channel, payload),
       getSchedulerCounts: () => ({ active: scheduler.activeCount, queued: scheduler.queuedCount }),
       getInteractiveActiveCount: () => listPresenceInteractiveRunSnapshots().length,
+      hasBlockedReport: id => tree.hasBlockedReport(id),
       // Atomic process-local correlation only; IDs never enter V2 DTOs.
       getInteractiveActiveInvocationIds: () => listPresenceInteractiveRunSnapshots().map((run) => run.invocationId),
     })
@@ -774,7 +778,7 @@ export default function (pi: ExtensionAPI) {
     pi.registerCommand("subagents", {
       description: "List, inspect, diagnose, or cancel process-local subagent runs",
       getArgumentCompletions: (prefix) => {
-        const fixed = ["list", "doctor", "cancel ", "details ", "focus ", "keep ", "promote "];
+        const fixed = ["list", "tree", "doctor", "cancel ", "details ", "focus ", "keep ", "promote "];
         const jobs = uxRegistry.snapshot().active;
         const interactive = listInteractiveRunUxSnapshots();
         const ids = [
@@ -784,10 +788,30 @@ export default function (pi: ExtensionAPI) {
         const values = [...fixed, ...ids].filter((value) => value.startsWith(prefix));
         return values.length > 0 ? values.map((value) => ({ value, label: value })) : null;
       },
-      handler: async (rawArgs, ctx) => {
+      handler: async function manage(rawArgs, ctx): Promise<void> {
         const command = parseSubagentsCommand(rawArgs);
         if (!command) {
-          ctx.ui.notify("Usage: /subagents [list|doctor|cancel|details|focus|keep|promote <full-id>]", "error");
+          ctx.ui.notify("Usage: /subagents [list|tree|doctor|cancel|details|focus|keep|promote <full-id>]", "error");
+          return;
+        }
+        const viewSession = backgroundSessionFence.capture();
+        const renderTree = async (jobs: ReturnType<typeof uxRegistry.list>) => {
+          const view = tree;
+          const core = listInteractiveRunUxSnapshots().some(run => run.coreTerminalId && jobs.some(job => job.id === run.invocationId));
+          const source = core ? await resolveHerdrCoreSource() : null;
+          const rows = source ? await coreTreeStatus(source).catch(() => undefined) : undefined;
+          return view.render(jobs, source && rows ? { root: source.terminalId, rows } : undefined);
+        };
+        if (command.kind === "tree") {
+          const text = await renderTree(uxRegistry.list());
+          if (!backgroundSessionFence.isCurrent(viewSession)) return;
+          if (ctx.mode === "tui" && ctx.hasUI && text && typeof ctx.ui.custom === "function") {
+            await showScreenPreview(ctx.ui, "Subagents · last observed", text, async () => {
+              if (!backgroundSessionFence.isCurrent(viewSession)) return;
+              const next = await renderTree(uxRegistry.list());
+              if (backgroundSessionFence.isCurrent(viewSession)) return next || "No observed subagent leaves.";
+            });
+          } else ctx.ui.notify(text ? `Subagents · last observed\n${text}` : "No observed subagent leaves.", "info");
           return;
         }
         if (command.kind === "doctor") {
@@ -847,17 +871,24 @@ export default function (pi: ExtensionAPI) {
             const live = getBackgroundJobSnapshot(command.id, backgroundJobs);
             const leafDetails = (live?.liveLeaves ?? []).map(leaf => `- childId: ${leaf.childId} · ${oneLine(leaf.stageLabel ? `${leaf.stageLabel} (${leaf.agent})` : leaf.agent, 96)}${leaf.taskIndex === undefined ? "" : ` · task ${leaf.taskIndex + 1}`} · steering: ${leaf.steerable ? "available" : "unavailable"}${leaf.clipped ? " · metadata clipped" : ""}`);
             if (live?.omittedLeaves) leafDetails.push(`- ${live.omittedLeaves} live leaves omitted`);
-            ctx.ui.notify([formatSubagentUxDetail(invocation, ctx.ui.theme?.fg.bind(ctx.ui.theme)), ...leafDetails].join("\n"), "info");
+            const branch = await renderTree([invocation]);
+            if (!backgroundSessionFence.isCurrent(viewSession)) return;
+            const surfaces = listInteractiveRunUxSnapshots().filter(run => run.invocationId === invocation.id);
+            ctx.ui.notify([formatSubagentUxDetail(invocation, ctx.ui.theme?.fg.bind(ctx.ui.theme)), branch, ...leafDetails,
+              ...surfaces.map(run => `- ${run.agent} · ${run.backend} · /subagents details ${run.runId}`),
+            ].filter(Boolean).join("\n"), "info");
             return;
           }
           const run = await inspectInteractiveRunForUx(command.id);
+          if (!backgroundSessionFence.isCurrent(viewSession)) return;
           if (!run) { ctx.ui.notify(`Unknown interactive run id: ${command.id}`, "error"); return; }
           const elapsed = Math.max(0, Date.now() - run.startedAt);
           ctx.ui.notify([
             `${run.agent} · interactive · ${formatInteractiveOwnershipForUx(run.ownership)}`,
             `- run: ${run.runId}`,
             `- backend: ${run.backend}${run.placement ? `/${run.placement}` : ""}`,
-            ...(run.coreTerminalId ? [`- Herdr Core terminal: ${run.coreTerminalId}`] : []),
+            ...(run.coreTerminalId ? [`- Herdr Core terminal: ${run.coreTerminalId}`, `- native: ${run.coreStatus ?? "unknown"}${run.coreTab ? ` · tab label: ${run.coreTab}` : ""}`,
+              ...(run.exists && !run.exited ? [`- same Core session: herdr-core attach ${run.coreTerminalId}`] : [])] : []),
             `- ownership: ${run.ownership}`,
             `- depth: ${run.depth}`,
             `- Job elapsed: ${durationText(elapsed)}`,
@@ -911,29 +942,90 @@ export default function (pi: ExtensionAPI) {
         const commandMode = (ctx as typeof ctx & { mode?: string }).mode;
         if (rawArgs.trim() === "" && commandMode === "tui" && jobs.length + interactive.length > 0) {
           const jobAttention: Record<(typeof jobs)[number]["status"], number> = { failed: 0, cancelling: 1, running: 2, completed: 3, cancelled: 4 };
+          const grouped = new Set(jobs.map(job => job.id));
+          const independent = interactive.filter(run => !run.invocationId || !grouped.has(run.invocationId));
+          const summaries = jobs.map(job => tree.summary(job.id));
           const entries = [
             ...jobs.map((job, index) => ({
               rank: jobAttention[job.status], startedAt: job.startedAt, id: job.id,
-              label: `${index + 1}. ${job.agent} · ${formatSubagentUxStatus(job.status, ctx.ui.theme?.fg.bind(ctx.ui.theme))}${job.preview ? ` · ${oneLine(job.preview, 96)}` : ""}`,
+              label: `${index + 1}. ${job.agent} · ${formatSubagentUxStatus(job.status, ctx.ui.theme?.fg.bind(ctx.ui.theme))}${summaries[index] ? ` · ${summaries[index]}` : ""}${job.preview ? ` · ${oneLine(job.preview, 96)}` : ""}`,
               detail: formatSubagentUxDetail(job, ctx.ui.theme?.fg.bind(ctx.ui.theme)), focusRunId: undefined as string | undefined,
             })),
-            ...interactive.map((run, index) => ({
+            ...independent.map((run, index) => ({
               rank: INTERACTIVE_OWNERSHIP_PRESENTATION[run.ownership].attention, startedAt: run.startedAt, id: run.runId,
               label: `${jobs.length + index + 1}. ${run.agent} · ${formatInteractiveOwnershipForUx(run.ownership)} · interactive${run.preview ? ` · ${oneLine(run.preview, 96)}` : ""}`,
-              detail: `Interactive ${run.runId}\n- backend: ${run.backend}${run.placement ? `/${run.placement}` : ""}\n- depth: ${run.depth}${run.herdr ? `\n- herdr transport: ${run.herdr.transport}\n- herdr target: ${run.herdr.target}\n- herdr orphan-risk: ${run.herdr.orphanRisk}` : ""}${run.preview ? `\n- preview: ${run.preview}` : ""}\nUse /subagents details ${run.runId} for an exact live diagnostic.`,
+              detail: "", // A surface selection always uses a fresh diagnostic or focus.
               focusRunId: run.runId,
             })),
           ].sort((left, right) => left.rank - right.rank || left.startedAt - right.startedAt || left.id.localeCompare(right.id)).slice(0, SUBAGENT_UX_SELECTOR_LIMIT);
           const pickerSession = backgroundSessionFence.capture();
-          const selected = await ctx.ui.select(`Subagents${jobs.length + interactive.length > SUBAGENT_UX_SELECTOR_LIMIT ? ` (${jobs.length + interactive.length - SUBAGENT_UX_SELECTOR_LIMIT} omitted)` : ""}`, entries.map((entry) => entry.label));
+          const omitted = jobs.length + independent.length - entries.length;
+          const selected = await ctx.ui.select(`Subagents · /subagents tree${omitted > 0 ? ` (${omitted} omitted)` : ""}`, entries.map((entry) => entry.label));
           const entry = entries.find((candidate) => candidate.label === selected);
           if (!backgroundSessionFence.isCurrent(pickerSession)) return;
-          if (entry?.focusRunId && await focusInteractiveRun(entry.focusRunId)) return;
-          const job = entry && backgroundJobs.get(entry.id);
-          if (entry && job?.status === "running") {
-            const action = await ctx.ui.select("Subagent action", ["Details", "Steer running child"]);
-            if (action === undefined) return;
-            if (action === "Steer running child") {
+          if (!entry) return;
+          if (entry.focusRunId) {
+            if (await focusInteractiveRun(entry.focusRunId) || !backgroundSessionFence.isCurrent(pickerSession)) return;
+            return manage(`details ${entry.focusRunId}`, ctx);
+          }
+          const job = backgroundJobs.get(entry.id);
+          const invocation = uxRegistry.get(entry.id);
+          const surfaces = interactive.filter(run => run.invocationId === entry.id);
+          if (invocation && (job || surfaces.length || tree.summary(entry.id))) {
+            const action = await ctx.ui.select("Subagent action", ["Details", "Full tree",
+              ...(surfaces.length ? ["Open screen"] : []),
+              ...(job?.status === "running" ? ["Steer running child"] : []),
+              ...(invocation.status === "running" ? ["Cancel group"] : []),
+              ...(invocation.kind === "background" && invocation.completedAt !== undefined ? ["View result"] : []),
+            ]);
+            if (!action || !backgroundSessionFence.isCurrent(pickerSession)) return;
+            if (action === "Full tree") return manage("tree", ctx);
+            if (action === "Details") return manage(`details ${entry.id}`, ctx);
+            if (action === "Cancel group") return manage(`cancel ${entry.id}`, ctx);
+            if (action === "View result") {
+              const result = selectRetainedBackgroundResult(ctx.sessionManager.getBranch(), entry.id);
+              if (result.kind === "selected") await showRetainedBackgroundResult(result.result, ctx.ui);
+              else ctx.ui.notify(formatBackgroundResultSelectionNotice(result), "warning");
+              return;
+            }
+            if (action === "Open screen") {
+              if (surfaces.some(run => run.coreTerminalId) && typeof ctx.ui.custom === "function") {
+                const current = () => !sessionShuttingDown && backgroundSessionFence.isCurrent(pickerSession);
+                const screens: Array<{ label: string; path: string[] }> = [];
+                const view = tree;
+                const source = await resolveHerdrCoreSource();
+                const selectedRows = source ? await coreTreeStatus(source).catch(() => undefined) : undefined;
+                const authority = await getTreePermitAuthority().catch(() => null);
+                if (source && selectedRows && authority) await view.render([invocation], { root: source.terminalId, rows: selectedRows }, screens);
+                if (!current()) return;
+                const choices = screens.filter(screen => surfaces.some(run => run.coreTerminalId === screen.path[0]));
+                if (choices.length && selectedRows && authority) {
+                  const labels = choices.map((screen, i) => `${i + 1}. ${screen.label}`);
+                  const choice = labels.length === 1 ? labels[0] : await ctx.ui.select("Subagent screen · read only", labels);
+                  if (!choice || !current()) return;
+                  const screen = choices[labels.indexOf(choice)];
+                  if (!screen) return;
+                  const anchor = surfaces.find(run => run.coreTerminalId === screen.path[0]);
+                  if (!anchor) return;
+                  const read = () => previewCoreRun(anchor.runId, invocation.id, screen.path, current, selectedRows, authority);
+                  const text = await read();
+                  if (!current()) return;
+                  if (text !== undefined) return showScreenPreview(ctx.ui, `Snapshot · ${screen.label}`, text, read);
+                  if (screen.path.length > 1) {
+                    ctx.ui.notify("Screen unavailable. Select the worker in hc-tui’s Agents panel.", "warning");
+                    return;
+                  }
+                  return manage(`details ${anchor.runId}`, ctx);
+                }
+              }
+              const labels = surfaces.map((run, i) => `${i + 1}. ${run.agent} · ${run.coreTerminalId ?? run.backend}`);
+              const choice = labels.length === 1 ? labels[0] : await ctx.ui.select("Direct child screen", labels);
+              if (!choice || !backgroundSessionFence.isCurrent(pickerSession)) return;
+              const run = surfaces[labels.indexOf(choice)];
+              if (!run || await focusInteractiveRun(run.runId) || !backgroundSessionFence.isCurrent(pickerSession)) return;
+              return manage(`details ${run.runId}`, ctx);
+            }
+            if (action === "Steer running child" && job?.status === "running") {
               const current = () => !sessionShuttingDown && backgroundSessionFence.isCurrent(pickerSession)
                 && backgroundJobs.get(job.id) === job;
               if (!current()) return;
@@ -1042,11 +1134,13 @@ export default function (pi: ExtensionAPI) {
   const runScheduledAgent = async (
     handle: SchedulerHandle,
     options: RunAgentOptions,
+    reservedView?: ReturnType<ExecutionTree["start"]>,
   ): Promise<SingleResult> => {
     let forkChildId: string | undefined;
     const schedulerKey = `${handle.generation}:${handle.id}`;
     const forkManager = options.delegationMode === "fork" ? forkManagers.get(schedulerKey) : undefined;
     const permitContext = treePermitSources.get(schedulerKey);
+    const leafView = reservedView ?? (options.invocationId ? tree.start(options.invocationId, options.agentName, options.reportPosition) : undefined);
     try {
       if (options.delegationMode === "fork" && !forkManager) throw new Error("Fork source ownership manager is unavailable for this invocation.");
       if (forkManager) {
@@ -1067,19 +1161,27 @@ export default function (pi: ExtensionAPI) {
           const backgroundJob = options.invocationId ? backgroundJobs.get(options.invocationId) : undefined;
           const reportSession = backgroundSessionFence.capture();
           let childRunning = true;
-          const childOptions = { ...options };
+          leafView?.starting(treePermitLease);
+          const childOptions: RunAgentOptions = { ...options, onWorking: leafView?.working };
           if (backgroundJob) {
             const available = () => childRunning && !options.signal?.aborted
               && backgroundJobs.get(backgroundJob.id) === backgroundJob && backgroundSessionFence.isCurrent(reportSession)
               && backgroundJob.status === "running" && !backgroundJob.controller?.signal.aborted;
             const childId = crypto.randomUUID();
-            childOptions.onParentReport = parentReports.bind({
+            const submitReport = parentReports.bind({
               jobId: backgroundJob.id,
               childId,
               agent: options.agentName,
               mode: backgroundJob.mode,
               ...options.reportPosition,
             }, available);
+            childOptions.onParentReport = (message, kind) => {
+              const accepted = submitReport(message, kind);
+              if (accepted && available()) {
+                leafView?.set(kind === "blocked" ? "blocked report" : kind === "question" ? "question" : "working");
+              }
+              return accepted;
+            };
             let installed: BackgroundLeafRecord | undefined;
             childOptions.onSteeringReady = (handle) => {
               if (!handle) {
@@ -1120,10 +1222,16 @@ export default function (pi: ExtensionAPI) {
           }
         }
       }, options.signal);
-      if (scheduled.started) return scheduled.value;
+      if (scheduled.started) {
+        const result = scheduled.value;
+        leafView?.set(result.stopReason === "aborted" ? "cancelled" : isResultError(result) ? "failed" : "completed");
+        return result;
+      }
+      leafView?.set("cancelled");
       if (forkManager && forkChildId) await forkManager.markTerminal(forkChildId, "no-launch");
       return makeUnstartedAbortResult(options.agentName, options.task, options.stageLabel, options.model);
     } catch (error) {
+      leafView?.set("failed");
       if (forkManager && forkChildId) await forkManager.markTerminal(forkChildId, "launch-failed").catch(() => undefined);
       const agent = options.agents.find((candidate) => candidate.name === options.agentName);
       const message = error instanceof Error ? error.message : String(error);
@@ -1207,6 +1315,19 @@ export default function (pi: ExtensionAPI) {
       }
     }
     const uxGeneration = uxRegistry.reset();
+    let refreshFooter: (() => void) | undefined;
+    let pending = false;
+    tree = new ExecutionTree(currentDepth > 0, (blockedEdge) => {
+      if (blockedEdge && uxRegistry.isCurrentGeneration(uxGeneration)) presenceProducer?.publish(uxRegistry.snapshot());
+      if (pending || !refreshFooter) return;
+      pending = true;
+      queueMicrotask(() => {
+        pending = false;
+        if (uxRegistry.isCurrentGeneration(uxGeneration)) {
+          try { refreshFooter?.(); } catch { /* disposed UI */ }
+        }
+      });
+    });
     discoveredAgents = [];
     sessionShuttingDown = false;
     discoveryCache.startSession();
@@ -1255,11 +1376,21 @@ export default function (pi: ExtensionAPI) {
       dashboardPublisher.startSession(ctx.sessionManager.getSessionId(), uxGeneration);
       presenceProducer?.startSession(ctx.sessionManager.getSessionId(), uxGeneration);
       const notifiedTerminalIds = new Set<string>();
-      const updateObservers = (snapshot: PiSubagentUxSnapshotLike, schedulerQueued = scheduler.queuedCount) => {
+      let lastFooter: string | undefined;
+      refreshFooter = () => {
+        if (!ctx.hasUI) return;
+        const snapshot = uxRegistry.snapshot();
+        const summary = snapshot.active.some(job => job.status === "running") ? tree.summary() : "";
+        const footer = formatSubagentUxFooter(snapshot, scheduler.queuedCount);
+        const text = summary ? `Agents ${summary} · Groups: ${formatSubagentUxFooter(snapshot)?.replace(/^subagents: /, "")}` : footer;
+        if (text !== lastFooter) ctx.ui.setStatus("pi-subagent-runs", text);
+        lastFooter = text;
+      };
+      const updateObservers = (snapshot: PiSubagentUxSnapshotLike) => {
         dashboardPublisher.publish(snapshot);
         presenceProducer?.publish(snapshot);
         if (ctx.hasUI) {
-          ctx.ui.setStatus("pi-subagent-runs", formatSubagentUxFooter(snapshot, schedulerQueued));
+          refreshFooter?.();
           for (const item of snapshot.recent) {
             const notification = subagentUxTerminalNotification(item.status);
             if (!notification || notifiedTerminalIds.has(item.id)) continue;
@@ -1276,7 +1407,7 @@ export default function (pi: ExtensionAPI) {
         }
       };
       unsubscribeUxStatus = uxRegistry.subscribe(updateObservers);
-      unsubscribeSchedulerStatus = scheduler.subscribe((state) => updateObservers(uxRegistry.snapshot(), state.queued));
+      unsubscribeSchedulerStatus = scheduler.subscribe(() => updateObservers(uxRegistry.snapshot()));
       unsubscribeInteractiveRunChanges = subscribeInteractiveRunChanges(() => {
         // Presence observes the registry only; lifecycle authority remains in
         // the runner. This republish lets deferred idle settlement see zero.
@@ -2358,6 +2489,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
         })));
         emitProgress(runningSlots);
 
+        const views = parallel.tasks.map((task, taskIndex) => tree.start(invocationId, task.agent, { stageIndex: index, taskIndex }));
         const maybeStageResults = await mapConcurrent(
           parallel.tasks,
           limits.maxConcurrency,
@@ -2395,14 +2527,15 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
                 }
               },
               makeDetails: makeDetails("chain"),
-            });
+            }, views[taskIndex]);
             runningSlots.replace(taskIndex, result);
             emitProgress(runningSlots);
             return result;
           },
           { signal },
         );
-        const stageResults = maybeStageResults.map((result, taskIndex) => {
+        const stageResults = Array.from(maybeStageResults, (result, taskIndex) => {
+          if (!result) views[taskIndex].set("cancelled");
           const stageResult = result ?? makeUnstartedAbortResult(
             parallel.tasks[taskIndex].agent,
             buildChainTaskFromStages(parallel.tasks[taskIndex].task, stages),
@@ -2612,6 +2745,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
 
     let results: SingleResult[];
     try {
+      const views = tasks.map((task, taskIndex) => tree.start(invocationId, task.agent, { taskIndex }));
       const maybeResults = await mapConcurrent(
         tasks,
         limits.maxConcurrency,
@@ -2648,14 +2782,15 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
               }
             },
             makeDetails: makeDetails("parallel"),
-          });
+          }, views[index]);
           resultSlots.replace(index, result);
           emitProgress();
           return result;
         },
         { signal },
       );
-      results = maybeResults.map((result, index) => {
+      results = Array.from(maybeResults, (result, index) => {
+        if (!result) views[index].set("cancelled");
         const terminalResult = result ?? makeUnstartedAbortResult(tasks[index].agent, tasks[index].task, undefined, tasks[index].model);
         resultSlots.replace(index, terminalResult);
         return terminalResult;

@@ -199,9 +199,14 @@ describe("tree permit authority immutable CAS snapshots", () => {
     const nested = await childScope.acquireReservation();
     assert.ok(nested);
     assert.equal(await nested.bindChildIdentity(grandchild), true);
+    current = parent;
+    assert.equal(await authority.matchesLiveBranch(2, (i, pid) => pid === [102, 103][i]), true);
+    assert.equal(await authority.matchesLiveBranch(1, (_, pid) => pid === 103), false);
     current = grandchild;
     const grandchildAuthority = await adoptTreePermitAuthority({ env: nested.exportChildEnv(), classifyIdentity: ids.classify, currentIdentity: () => current });
     assert.equal(await grandchildAuthority.inheritedLease!.release(), true);
+    current = parent;
+    assert.equal(await authority.matchesLiveBranch(2, () => true), false);
 
     current = child;
     assert.equal(await childScope.completeChild(nested), true);

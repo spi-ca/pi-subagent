@@ -51,6 +51,8 @@ export type InteractivePaneHandle =
 	| { mode: "herdr-core"; native: HerdrCoreTarget; placement?: never };
 
 export interface InteractivePaneSnapshot {
+	coreTab?: string;
+	coreStatus?: string;
 	exists: boolean;
 	exited?: boolean;
 	title?: string;
@@ -173,6 +175,9 @@ export const herdrCoreInteractivePaneBackend: InteractivePaneBackend = {
 	},
 	async inspect(handle) {
 		return handle.mode === "herdr-core" ? await inspectHerdrCoreTerminal(handle.native) : undefined;
+	},
+	async inspectForUx(handle) {
+		return handle.mode === "herdr-core" ? await inspectHerdrCoreTerminal(handle.native, true) : undefined;
 	},
 	// The active runner uses the authenticated lifecycle channel for abort.
 	// Never send terminal input or mutate an address that could resolve by name.

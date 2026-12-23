@@ -12,6 +12,8 @@ root parent(depth `0`)만 `subagent` source producer를 활성화한다. nested 
 
 state는 bounded `subagents` aggregate(`running`, `cancelling`, `queued`, `completed`, `failed`, `cancelled`, `omitted`)와 검증 가능한 경우의 `progress.completed/total`만 투영한다. `running`과 `cancelling`은 invocation 단위인 UX registry를 기준으로 하며, 병렬 child 단위인 scheduler active 수와 서로 빼거나 합치지 않는다. exact interactive invocation ID는 UX에 아직 없는 invocation만 보강하고, scheduler active 수는 invocation identity가 전혀 없는 호환 fallback에서만 사용한다. `queued`는 scheduler queue 수다. terminal edge를 먼저 commit한 뒤 generation·state·progress·attention·counter가 모두 같은 state는 sequence를 배정하지 않고 생략한다. cache는 accepted state만 기억하고 source lifecycle/withdraw/rotation에서 비워지므로 rejected publish는 retry 가능하며 retained replay와 failover를 막지 않는다. public subagent input/result와 accounting은 바뀌지 않으며 usage는 presence projection에 넣지 않는다.
 
+직계 background leaf가 `blocked`를 보고하면 [공통 차단 표시 규칙](./pi-herdr-presence-integration.md)에 따라 `waiting`과 `blocked` attention을 사용한다. 첫 수락 뒤 다른 집계 변경에는 `retained`를 사용하며 occurrence만 바꾸려고 재발행하지 않는다. 기존 invocation 수와 scheduler 수는 그대로 유지한다.
+
 ## Terminal mapping and dedupe
 
 UX registry의 `completed`, `failed`, `cancelled` terminal만 shared terminal outcome으로 매핑한다. invocation ID는 process-local dedupe에만 쓰고 wire에 내보내지 않는다. 최신 bounded terminal window에서 처음 본 ID만 chronological order로 publish하며, 새 failed edge만 failure attention을 만든다. terminal은 live-only이며 retained state replay로 다시 publish하지 않는다.

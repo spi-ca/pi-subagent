@@ -26,6 +26,7 @@ const surfaces = Array.from({ length: 40 }, (_, i) => ({ runId: `exact-run-${i}`
 const focused: string[] = [];
 mock.module("../../src/runtime/runner", () => ({ ...runner,
   runAgent: async (options: Options) => {
+    options.onWorking?.();
     options.onSteeringReady?.(Object.assign(async () => { routed.push(options); return "submitted" as const; }, { isAvailable: () => true }));
     await new Promise<void>(finish => onLeaf({ options, finish }));
     return { agent: options.agentName, agentSource: "user", task: options.task, exitCode: 0, messages: [], stderr: "",
@@ -127,7 +128,7 @@ test("native steering uses exact live leaves, skips single leaf selection, and r
     register({ registerToolRenderer() {}, registerMessageRenderer() {}, registerFlag() {},
       registerTool: (value: any) => { if (value.name === "subagent") tool = value; },
       registerCommand: (name: string, value: any) => commands.set(name, value),
-      getFlag: (name: string) => name === "subagent-max-active" ? "2" : undefined,
+      getFlag: (name: string) => ["subagent-max-active", "subagent-max-concurrency"].includes(name) ? "2" : undefined,
       on: (name: string, handler: any) => {
         const previous = handlers.get(name);
         handlers.set(name, previous ? async (...args: any[]) => { await previous(...args); return handler(...args); } : handler);
@@ -157,7 +158,11 @@ test("native steering uses exact live leaves, skips single leaf selection, and r
     assert.match(notices.at(-1)!, /512 UTF-8/); assert.equal(routed.length, 1);
     await invoke({ action: "cancel", id: single }); leaves[0]!.finish();
 
-    const parallel = await start({ tasks: [{ agent: "a", task: "left" }, { agent: "a", task: "right" }] }, 2);
+    const parallel = await start({ tasks: [{ agent: "a", task: "left" }, { agent: "a", task: "right" }, { agent: "a", task: "later" }] }, 2);
+    await command("tree", ctx);
+    assert.match(notices.at(-1)!, /↳ a · working.*\n↳ a #2 · working/);
+    assert.match(notices.at(-1)!, /↳ a #3 · queued/);
+    assert.doesNotMatch(notices.at(-1)!, /left|right|later/);
     const status = await invoke({ action: "status", id: parallel });
     const ids = status.structuredContent.jobs[0].liveLeaves.map((leaf: any) => leaf.childId);
     select = async (title, labels) => title === "Subagent action" ? "Steer running child"
@@ -178,9 +183,17 @@ test("native steering uses exact live leaves, skips single leaf selection, and r
     input = async () => { await invoke({ action: "cancel", id: parallel }); return "must not send"; };
     await command("", ctx); assert.equal(routed.length, 2);
     assert.match(notices.at(-1)!, /unavailable/);
+    const settled = new Promise<void>(resolve => {
+      const off = registry.subscribe(snapshot => {
+        if (snapshot.recent.some(item => item.id === parallel)) { off(); resolve(); }
+      });
+    });
     leaves[1]!.finish(); leaves[2]!.finish();
+    await settled;
 
     const stale = await start({ agent: "a", task: "stale" }, 1);
+    await command("tree", ctx);
+    assert.match(notices.filter(line => line.startsWith("Subagents · last observed")).at(-1)!, /↳ a #3 · cancelled/);
     select = async (title, labels) => title === "Subagent action" ? "Steer running child" : labels.find(label => label.includes("a ·"));
     input = async () => { await handlers.get("session_start")({}, ctx); return "old dialog"; };
     await command("", ctx); assert.equal(routed.length, 2);

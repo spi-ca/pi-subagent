@@ -174,11 +174,10 @@ export async function resolveHerdrCoreSource(env = process.env, callerPid = proc
 
 // Serialize only the list/run pair for competing brokers. Labels are display
 // hints, never terminal authority. A stale/busy lock must not block a launch.
-async function reserveTab(source, space, role) {
-  const title = role[0].toUpperCase() + role.slice(1, 24);
+async function reserveTab(source, space, title) {
   const fallback = { tab: `${title} #${randomUUID().slice(0, 8)}` };
   const dir = path.dirname(source.socketPath);
-  const key = createHash("sha256").update(JSON.stringify([source.coreId, space, title])).digest("hex").slice(0, 32);
+  const key = createHash("sha256").update(JSON.stringify([source.coreId, space])).digest("hex").slice(0, 32);
   let release;
   for (let attempt = 0; ; attempt++) {
     try {
@@ -199,12 +198,19 @@ async function reserveTab(source, space, role) {
       }
       break;
     } catch (error) {
-      if (!["EEXIST", "EADDRINUSE"].includes(error.code) || attempt >= 12) return fallback;
+      if (!["EEXIST", "EADDRINUSE"].includes(error.code)) return fallback;
+      if (attempt >= 12) return undefined; // Prefer a worker over an unbounded burst of tabs.
       await delay(10);
     }
   }
   try {
     const { terminals } = await coreRequest(source, "terminal.list", { labels: { "herdr.space": space } });
+    // Share one budget across simultaneous jobs from the same terminal. Never
+    // move an existing tab; another root in this space gets its own budget.
+    if (terminals.filter(row => row.parent === source.terminalId && row.labels?.["herdr.tab"]).length >= 5) {
+      release();
+      return undefined;
+    }
     const used = new Set(terminals.map((row) => row.labels?.["herdr.tab"]));
     let tab = title;
     for (let n = 2; used.has(tab); n++) tab = `${title} #${n}`;
@@ -215,21 +221,23 @@ async function reserveTab(source, space, role) {
   }
 }
 
-export async function allocateHerdrCoreTerminal(source, callerPid, argv, cwd, env, role = "agent") {
+export async function allocateHerdrCoreTerminal(source, callerPid, argv, cwd, env, role = "agent", nested = false) {
   const before = await coreRequest(source, "terminal.get", { terminal: source.terminalId });
   const stillManaged = () => hasAncestor(callerPid, source.rootPid, source.rootStartedAt);
   if (!matchesTerminal(before, source) || before.state !== "live" || !stillManaged()) throw new Error("Herdr Core parent is no longer managed");
-  // An unplaced worker can be hidden behind its parent. Inherit only the
-  // verified space, never the parent's tab, popup state or presence labels.
+  // hc-tui nests only children without a space. Never copy the parent's tab,
+  // popup state or presence labels, or synthesize a cwd-based workspace.
   const space = before.labels?.["herdr.space"];
   const placed = typeof space === "string" && space.trim() && Buffer.byteLength(space) <= 256
-    && !/[\x00-\x1f\x7f-\x9f]/.test(space);
-  const reservation = placed ? await reserveTab(source, space, role) : undefined;
+    && !/[\p{C}\p{Zl}\p{Zp}]/u.test(space);
+  const title = /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(role) ? role[0].toUpperCase() + role.slice(1, 24) : "Agent";
+  const reservation = placed && !nested ? await reserveTab(source, space, title) : undefined;
   // The Pi ownership/lease protocol also supports promoted children. Keep the
   // real Core parent link, but don't let Core override that ownership transfer.
   const value = await coreRequest(source, "terminal.run", {
     argv, cwd, env, caller: source.terminalId, parent: source.terminalId,
-    ...(reservation ? { labels: { "herdr.space": space, "herdr.tab": reservation.tab, "herdr.title": reservation.tab } } : {}),
+    labels: reservation ? { "herdr.space": space, "herdr.tab": reservation.tab, "herdr.title": reservation.tab }
+      : { "herdr.title": title },
     wait: false, no_notify: true, outlive_parent: true, keep: false, rm: true,
   }, stillManaged).finally(() => reservation?.release?.());
   const rootStartedAt = processFacts(value.pid)?.startedAt;
@@ -246,6 +254,69 @@ export async function allocateHerdrCoreTerminal(source, callerPid, argv, cwd, en
   return target;
 }
 
+// One explicit tree read, never a background poll. Expose only native state
+// words and parent edges reachable from this verified local terminal.
+export async function coreTreeStatus(source) {
+  const { terminals } = await coreRequest(source, "terminal.list", {});
+  const root = terminals.find(t => matchesTerminal(t, source));
+  if (root?.state !== "live") return undefined;
+  const children = new Map();
+  for (const t of terminals) {
+    if (!address(t.address) || !address(t.parent) || t.state !== "live") continue;
+    if (!children.has(t.parent)) children.set(t.parent, []);
+    children.get(t.parent).push(t);
+  }
+  const result = new Map();
+  const queue = [source.terminalId];
+  for (const parent of queue) {
+    for (const t of children.get(parent) ?? []) {
+      if (result.has(t.address) || t.address === source.terminalId) continue;
+      const state = t.status?.state;
+      result.set(t.address, { parent, pid: t.pid, created: t.created_ms, state: ["working", "idle", "done", "blocked", "error"].includes(state) ? state : "unknown" });
+      queue.push(t.address);
+    }
+  }
+  return result;
+}
+
+// Only the runner supplies the exact live direct target. A tree row can
+// suggest an address, never authorize reading outside that native branch.
+export async function readCoreScreen(target, pathIds, current, selected, authority) {
+  if (!isHerdrCoreTarget(target) || !Array.isArray(pathIds) || !pathIds.length || pathIds.length > 16
+    || pathIds[0] !== target.terminalId || !pathIds.every(address) || new Set(pathIds).size !== pathIds.length) return;
+  const verify = async () => {
+    if (!current()) return;
+    const { terminals } = await coreRequest(target, "terminal.list", {});
+    const rows = new Map(terminals.map(row => [row.address, row]));
+    if (!matchesTerminal(rows.get(target.terminalId), target)) return;
+    const stamps = [];
+    for (const [i, id] of pathIds.entries()) {
+      const row = rows.get(id);
+      const pinned = selected.get(id);
+      if (!row || !pinned || row.pid !== pinned.pid || row.created_ms !== pinned.created || row.parent !== pinned.parent
+        || row.parent !== (i ? pathIds[i - 1] : target.parentTerminalId) || row.state !== "live"
+        || !positive(row.pid) || !positive(row.created_ms) || row.keep !== false || row.rm !== true
+        || terminals.some(t => t.name === id && t.address !== id)) return;
+      const start = processFacts(row.pid)?.startedAt;
+      if (!start || (!i && start !== target.rootStartedAt)) return;
+      stamps.push({ pid: row.pid, start });
+    }
+    const owners = [];
+    if (!await authority.matchesLiveBranch(stamps.length, (i, pid, startedAt) => {
+      const root = stamps[i];
+      if (pid === root.pid || !hasAncestor(pid, root.pid, root.start) || processFacts(pid)?.startedAt !== startedAt) return false;
+      owners[i] = [pid, startedAt];
+      return true;
+    })) return;
+    return JSON.stringify([stamps, owners]);
+  };
+  const stamp = await verify();
+  if (!stamp || !current()) return;
+  const screen = await coreRequest(target, "terminal.read", { terminal: pathIds.at(-1), lines: 0 }, current);
+  if (screen.how !== "screen" || typeof screen.text !== "string" || stamp !== await verify() || !current()) return;
+  return screen.text;
+}
+
 async function observe(target) {
   if (!isHerdrCoreTarget(target)) return undefined;
   try {
@@ -255,10 +326,17 @@ async function observe(target) {
   } catch { /* don't conflate a transport/fingerprint failure with absence */ }
   return undefined;
 }
-export async function inspectHerdrCoreTerminal(target) {
+export async function inspectHerdrCoreTerminal(target, forUx = false) {
   const value = await observe(target);
   if (value === null) return { exists: false };
-  return value && { exists: true, exited: value.state === "finished" };
+  if (!value) return undefined;
+  const result = { exists: true, exited: value.state === "finished" };
+  if (forUx) {
+    const tab = value.labels?.["herdr.tab"];
+    if (typeof tab === "string" && /^[A-Za-z0-9._# -]{1,64}$/.test(tab)) result.coreTab = tab;
+    if (["working", "idle", "done", "blocked", "error"].includes(value.status?.state)) result.coreStatus = value.status.state;
+  }
+  return result;
 }
 // Check the exact child's start tuple and its live ancestry in the allocated
 // root. A child that has already been reparented cannot be bound this way.

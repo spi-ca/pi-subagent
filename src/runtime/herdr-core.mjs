@@ -44,8 +44,15 @@ export function parseHerdrCoreEnvironment(env = process.env) {
 function socketGeneration(socketPath) {
   try {
     const stat = fs.lstatSync(socketPath, { bigint: true });
-    if (!stat.isSocket() || stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o077n) !== 0n
+    if (!stat.isSocket() || stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o022n) !== 0n
       || fs.realpathSync(socketPath) !== socketPath) return null;
+    // Linux Core can create 0750 sockets under its private runtime directory.
+    // Never allow shared writes, even when the directory prevents traversal.
+    if ((stat.mode & 0o077n) !== 0n) {
+      if (process.platform !== "linux") return null;
+      const dir = fs.lstatSync(path.dirname(socketPath), { bigint: true });
+      if (!dir.isDirectory() || dir.uid !== stat.uid || (dir.mode & 0o777n) !== 0o700n) return null;
+    }
     return { socketDev: stat.dev.toString(), socketIno: stat.ino.toString() };
   } catch { return null; }
 }

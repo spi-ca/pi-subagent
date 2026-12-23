@@ -142,6 +142,15 @@ test("Core auto-selection proves the local caller, honors overrides, and never s
 		assert.equal(await resolveInteractiveTerminalMode({ ...core.env, PI_SUBAGENT_TERMINAL_MODE: "inline" }), "inline");
 		assert.equal(await resolveInteractiveTerminalMode({ PI_SUBAGENT_TERMINAL_MODE: "herdr-core" }), "herdr-core");
 		assert.match(herdrInteractivePaneBackend.availabilityError({ ...legacy, ...core.env })!, /unavailable under Herdr Core/);
+		if (linux) {
+			await fs.promises.chmod(core.env.HC_TERMINAL_SOCKET, 0o750);
+			assert.equal(await resolveInteractiveTerminalMode(core.env), "herdr-core");
+			await fs.promises.chmod(core.root, 0o750);
+			const before = core.requests.length;
+			assert.equal(await resolveInteractiveTerminalMode(core.env), "inline");
+			assert.equal(core.requests.length, before);
+			await fs.promises.chmod(core.root, 0o700);
+		}
 		core.setSourcePid(2_000_000_000);
 		assert.equal(await resolveInteractiveTerminalMode({ ...legacy, ...core.env }), "inline");
 		await fs.promises.chmod(core.env.HC_TERMINAL_SOCKET, 0o660);
@@ -155,6 +164,7 @@ test("Core broker gates direct argv behind exact durable allocation and only clo
 	if (!supported) return;
 	const core = await fakeCore();
 	try {
+		if (linux) await fs.promises.chmod(core.env.HC_TERMINAL_SOCKET, 0o750);
 		const run = await stage(core, "core-child");
 		const { paths } = run;
 		const allocation = parseAllocationRecordV2(await readBrokerJson(paths.allocationPath), "core-child");

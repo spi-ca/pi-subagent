@@ -16,6 +16,7 @@ import { createCmuxControlCommandRunner, getCmuxControlRequestManager } from "./
 import { TmuxControlClient, createTmuxControlCommandRunner } from "./tmux-control.mjs";
 import { MINIMUM_CMUX_VERSION, MINIMUM_TMUX_VERSION, isStableSemverAtLeast, isStableTmuxVersionAtLeast } from "./version-policy.mjs";
 import { recordPhase0LiveTelemetry } from "./phase0-live-telemetry.mjs";
+import { allocateHerdrCoreTerminal, bindsHerdrCoreAllocation, closeHerdrCoreTerminal, isHerdrCoreSource, isHerdrCoreTarget, sameHerdrCoreTarget, verifyHerdrCoreGateTarget } from "./herdr-core.mjs";
 import { isValidTmuxWindowLabel } from "./tmux-window-label.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -177,8 +178,10 @@ function processStartedAt(pid) {
   try {
     if (process.platform === "linux") { const stat = fsSync.readFileSync(`/proc/${pid}/stat`, "utf8"); const close = stat.lastIndexOf(")"); const fields = stat.slice(close + 1).trim().split(/\s+/); const started = Number(fields[19]); return Number.isSafeInteger(started) && started > 0 ? started : null; }
     if (process.platform === "darwin") {
-      const probe = spawnSync("/bin/ps", ["-o", "stat=", "-o", "lstart=", "-p", String(pid)], { encoding: "utf8" });
-      if (probe.status !== 0) return null;
+      const probe = spawnSync("/bin/ps", ["-o", "stat=", "-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" }, timeout: 1_000, maxBuffer: 8 * 1024,
+      });
+      if (probe.status !== 0 || probe.error) return null;
       const [stat, ...startedAtFields] = String(probe.stdout).trim().split(/\s+/); const state = stat?.[0]; const startedAtText = startedAtFields.join(" ");
       if (!stat || !state || !new Set(["R", "S", "D", "I", "T", "U"]).has(state) || !/^[<NLs+]*$/.test(stat.slice(1))
         || !/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|0[1-9]|[12][0-9]|3[01]) [0-2][0-9]:[0-5][0-9]:[0-5][0-9] [0-9]{4}$/.test(startedAtText)) return null;
@@ -221,17 +224,18 @@ function hasConsistentArgv() {
   // --project-root is accepted as an ignored compatibility argument from
   // parent processes loaded before executable path-policy removal.
   const valueFlags = new Set(["--run-dir", "--nonce", "--runtime", "--runtime-interpreter", "--backend", "--wrapper", "--project-root"]);
-  let verifyGateCount = 0, verifyHerdrDirectGateCount = 0, acceptanceCheckpointCount = 0, acceptancePostallocationCheckpointCount = 0;
+  let verifyGateCount = 0, verifyCoreGateCount = 0, verifyHerdrDirectGateCount = 0, acceptanceCheckpointCount = 0, acceptancePostallocationCheckpointCount = 0;
   for (let index = 2; index < process.argv.length; index += 1) {
     const value = process.argv[index];
     if (value === "--verify-gate") { verifyGateCount += 1; continue; }
+    if (value === "--verify-core-gate") { verifyCoreGateCount += 1; continue; }
     if (value === "--verify-herdr-direct-gate") { verifyHerdrDirectGateCount += 1; continue; }
     if (value === "--acceptance-preallocation-checkpoint") { acceptanceCheckpointCount += 1; continue; }
     if (value === "--acceptance-postallocation-checkpoint") { acceptancePostallocationCheckpointCount += 1; continue; }
     if (!valueFlags.has(value) || index + 1 >= process.argv.length || process.argv[index + 1].startsWith("--")) return false;
     index += 1;
   }
-  return verifyGateCount <= 1 && verifyHerdrDirectGateCount <= 1 && acceptanceCheckpointCount <= 1 && acceptancePostallocationCheckpointCount <= 1;
+  return verifyGateCount + verifyCoreGateCount + verifyHerdrDirectGateCount <= 1 && acceptanceCheckpointCount <= 1 && acceptancePostallocationCheckpointCount <= 1;
 }
 function singleArg(name) {
   const positions = process.argv.flatMap((value, index) => value === name ? [index] : []);
@@ -466,6 +470,7 @@ function intent(value) {
     || value.terminalMode === "herdr-pane" && hasLayout && typeof value.workingDirectory !== "string"
     || value.terminalMode === "cmux-pane" && (!hasLayout || requiresControl && !control(value.control))
     || tmuxControlV3 && (value.transport !== "tmux-control-v1" || !artifactPathEquals(value.transportGatePath, "transport-gate.json") || typeof value.transportGateDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.transportGateDigest))) return null;
+  if (value.terminalMode === "herdr-core") return !hasLayout && typeof value.workingDirectory === "string" && isHerdrCoreSource(value.source) ? value : null;
   const sourceValid = value.terminalMode === "cmux-pane"
     ? exact(value.source, ["workspaceId", "sourceSurfaceId"]) && isUuidString(value.source.workspaceId) && isUuidString(value.source.sourceSurfaceId)
     : value.terminalMode === "tmux-pane" ? tmuxSource(value.source)
@@ -526,6 +531,7 @@ function allocation(value, runId) {
   const transportKeys = value.version === 3 ? ["transport", "intentDigest"] : [];
   if (!exact(value, hasLayout ? [...baseKeys, "layout", "placement", "container", ...(requiresControl ? ["control"] : []), ...transportKeys] : [...baseKeys, ...transportKeys])) return null;
   if (value.version === 3 && (value.terminalMode !== "tmux-pane" || value.transport !== "tmux-control-v1" || typeof value.intentDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.intentDigest))) return null;
+  if (value.terminalMode === "herdr-core") return !hasLayout && isHerdrCoreTarget(value.target) ? value : null;
   if (requiresControl && (!hasLayout || !value.control || value.control.transport !== "cmux-control-v2" || !isStableSemverAtLeast(value.control.appVersion, MINIMUM_CMUX_VERSION))) return null;
   if (value.terminalMode === "herdr-pane") {
     if (!herdrTarget(value.target)) return null;
@@ -559,6 +565,7 @@ function gate(value, runId, terminalMode) {
   return exact(value, ["version", "runId", "terminalMode", "launchPath", "publishedAt"]) ? value : null;
 }
 function targetFromAllocation(value) {
+  if (value.terminalMode === "herdr-core") return { mode: "herdr-core", ...value.target };
   return value.terminalMode === "cmux-pane"
     ? { mode: "cmux-pane", workspaceId: value.target.workspaceId, surfaceId: value.target.surfaceId, paneId: value.target.paneId }
     : value.terminalMode === "herdr-pane"
@@ -569,6 +576,7 @@ function targetFromAllocation(value) {
       : { mode: "tmux-pane", socketPath: value.target.socketPath, serverPid: value.target.serverPid, paneId: value.target.paneId, panePid: value.target.panePid, generation: value.target.generation };
 }
 function sameTarget(left, right) {
+  if (left.mode === "herdr-core") return right.mode === "herdr-core" && sameHerdrCoreTarget(left, right);
   return left.mode === right.mode && (left.mode === "cmux-pane"
     ? cmuxIdsEqual(left.workspaceId, right.workspaceId) && cmuxIdsEqual(left.surfaceId, right.surfaceId) && cmuxIdsEqual(left.paneId, right.paneId)
     : left.mode === "herdr-pane"
@@ -582,6 +590,8 @@ function isTmuxSourceTarget(intentRecord, target) {
     && target.paneId === intentRecord.source.sourcePaneId;
 }
 function isSourceTarget(intentRecord, target) {
+  if (intentRecord?.terminalMode === "herdr-core") return target?.mode === "herdr-core"
+    && (target.terminalId === intentRecord.source.terminalId || target.rootPid === intentRecord.source.rootPid);
   return intentRecord?.terminalMode === "cmux-pane"
     ? target?.mode === "cmux-pane" && cmuxIdsEqual(target.workspaceId, intentRecord.source.workspaceId) && cmuxIdsEqual(target.surfaceId, intentRecord.source.sourceSurfaceId)
     : intentRecord?.terminalMode === "herdr-pane"
@@ -592,6 +602,7 @@ function allocationMatchesIntentSource(intentRecord, allocationRecord) {
   if (!intentRecord || !allocationRecord || intentRecord.terminalMode !== allocationRecord.terminalMode) return false;
   const layoutIntent = Object.hasOwn(intentRecord, "layout"), layoutAllocation = Object.hasOwn(allocationRecord, "layout");
   if (layoutIntent !== layoutAllocation) return false;
+  if (intentRecord.terminalMode === "herdr-core") return !layoutIntent && bindsHerdrCoreAllocation(intentRecord.source, allocationRecord.target);
   if (intentRecord.terminalMode === "herdr-pane") {
     const sourceMatches = sameHerdrGeneration(intentRecord.source.generation, allocationRecord.target.generation)
       && allocationRecord.target.socketPath === intentRecord.source.socketPath
@@ -680,7 +691,7 @@ function validStateDependencies(allocationRecord, decisionRecord, launchRecord, 
   return true;
 }
 async function residualRisk(runId) {
-  recordPhase0LiveTelemetry(backendMode === "tmux-pane" ? "tmux" : backendMode === "herdr-pane" ? "herdr" : "cmux", "residualRecovery", 1, "broker");
+  if (backendMode !== "herdr-core") recordPhase0LiveTelemetry(backendMode === "tmux-pane" ? "tmux" : backendMode === "herdr-pane" ? "herdr" : "cmux", "residualRecovery", 1, "broker");
   await immutable(p("residual-risk.json"), { version: protocolVersion, runId, reason: "possible-unrecorded-allocation", recordedAt: now() }).catch(() => {});
 }
 async function status(runId, phase, errorCode) {
@@ -701,6 +712,10 @@ async function rollback(target, intentRecord) {
   // A backend response that aliases the immutable source is never rollback
   // authority, even if its other fingerprint fields happen to match.
   if (isSourceTarget(intentRecord, target)) return false;
+  if (target.mode === "herdr-core") {
+    const { mode: _mode, ...native } = target;
+    return await closeHerdrCoreTerminal(native);
+  }
   if (target.mode === "herdr-pane") {
     // Direct auto layout is already executing a gate-closed wrapper. It is
     // never rollback authority after layout.apply, including known failures.
@@ -1042,7 +1057,7 @@ function startAcceptanceCheckpointWatchdog(identity) {
   // watchdog eventually resumes it, so an interrupted acceptance controller
   // retains the normal durable-publication recovery path. It verifies the
   // broker start identity again before SIGCONT, preventing PID-reuse signals.
-  const script = `const fs=require("node:fs"),{spawnSync}=require("node:child_process");const [pidText,startedText,file]=process.argv.slice(1);const pid=Number(pidText),started=Number(startedText);const current=()=>{try{if(process.platform==="linux"){const s=fs.readFileSync("/proc/"+pid+"/stat","utf8"),i=s.lastIndexOf(")"),f=s.slice(i+1).trim().split(/\\s+/);return Number(f[19])}const r=spawnSync("/bin/ps",["-o","lstart=","-p",String(pid)],{encoding:"utf8"});return r.status===0?Date.parse(String(r.stdout).trim()+" UTC"):null}catch{return null}};setTimeout(()=>{try{const v=JSON.parse(fs.readFileSync(file,"utf8"));if(v&&v.broker&&v.broker.pid===pid&&v.broker.startedAt===started&&current()===started)process.kill(pid,"SIGCONT")}catch{}},5000);`;
+  const script = `const fs=require("node:fs"),{spawnSync}=require("node:child_process");const [pidText,startedText,file]=process.argv.slice(1);const pid=Number(pidText),started=Number(startedText);const current=()=>{try{if(process.platform==="linux"){const s=fs.readFileSync("/proc/"+pid+"/stat","utf8"),i=s.lastIndexOf(")"),f=s.slice(i+1).trim().split(/\\s+/);return Number(f[19])}const r=spawnSync("/bin/ps",["-o","lstart=","-p",String(pid)],{encoding:"utf8",env:{LC_ALL:"C",TZ:"UTC"},timeout:1000,maxBuffer:8192});return r.status===0&&!r.error?Date.parse(String(r.stdout).trim()+" UTC"):null}catch{return null}};setTimeout(()=>{try{const v=JSON.parse(fs.readFileSync(file,"utf8"));if(v&&v.broker&&v.broker.pid===pid&&v.broker.startedAt===started&&current()===started)process.kill(pid,"SIGCONT")}catch{}},5000);`;
   const watchdog = spawn(process.execPath, ["-e", script, String(identity.pid), String(identity.startedAt), p("acceptance-allocation-checkpoint.json")], { detached: true, stdio: "ignore" });
   watchdog.unref();
 }
@@ -1107,6 +1122,24 @@ async function validateTmuxControlGate(intentRecord, allowAdditionalPanes = fals
     && rowsMatch && gateArtifact.digest === intentRecord.transportGateDigest;
 }
 
+async function allocateCore(i) {
+  if (processStartedAt(i.parentPid) !== i.parentStartedAt) throw new Error("Herdr Core parent process changed");
+  const wrapper = p("cmux-wrapper.sh");
+  if (regularFile(wrapper, true) !== wrapper) throw new Error("Herdr Core wrapper is unavailable");
+  // Core merges env into its daemon environment. Privileged-mode non-login
+  // Bash ignores shell hooks/functions. The clean shell preserves only the
+  // actual Core-injected identity, and execs the wrapper only after the exact
+  // gate succeeds. This keeps Core's root PID bound through bootstrap/exit.
+  const bootstrap = `cd / && exec /usr/bin/env -i PATH="$PATH" HOME="$HOME" TMPDIR="$TMPDIR" TERM="$TERM" HC_TERMINAL_ID="$HC_TERMINAL_ID" HC_TERMINAL_SOCKET="$HC_TERMINAL_SOCKET" HC_SOCKET="$HC_TERMINAL_SOCKET" HC_SCOPE="$HC_SCOPE" /bin/bash --noprofile --norc -p -c 'wrapper="$1"; shift; "$@" && exec "$wrapper"' pi-subagent-core "$@"`;
+  const argv = ["/bin/bash", "--noprofile", "--norc", "-p", "-c", bootstrap, "pi-subagent-core", wrapper, i.runtimePath, i.brokerEntrypoint,
+    "--verify-core-gate", "--run-dir", runDir, "--nonce", i.brokerNonce, "--runtime", i.runtimePath,
+    "--runtime-interpreter", i.runtimeInterpreterPath, "--backend", i.backendPath, "--wrapper", wrapper];
+  const native = await allocateHerdrCoreTerminal(i.source, i.parentPid, argv, i.workingDirectory, {
+    ...HERDR_DIRECT_STARTUP_ENV, PATH: commandEnv.PATH, HOME: commandEnv.HOME, TMPDIR: commandEnv.TMPDIR,
+  });
+  return { mode: "herdr-core", ...native };
+}
+
 async function main() {
   try { await validateRunAuthority(); } catch { process.exitCode = 2; return; }
   const intentArtifact = await readBoundExact(p("launch-intent.json"));
@@ -1145,16 +1178,24 @@ async function main() {
     process.kill(process.pid, "SIGSTOP");
   }
   let target;
-  try { target = i.terminalMode === "cmux-pane" ? await allocateCmux(i) : i.terminalMode === "herdr-pane" ? await allocateHerdr(i) : await allocateTmux(i); } catch (error) {
+  try {
+    if (i.terminalMode === "herdr-core") target = await allocateCore(i);
+    else if (i.terminalMode === "cmux-pane") target = await allocateCmux(i);
+    else if (i.terminalMode === "herdr-pane") target = await allocateHerdr(i);
+    else target = await allocateTmux(i);
+  } catch (error) {
     if (process.env.PI_SUBAGENT_ACCEPTANCE_HARNESS === "1") console.error(`[pi-subagent acceptance broker] allocation failed: ${error instanceof Error ? error.message : "unknown"}`);
     // Successful allocation with no canonical identity cannot be safely
     // rediscovered. Keep the intent/status for manual recovery.
-    if (isHerdrUnknownOutcome(error)
+    if (isHerdrUnknownOutcome(error) || error?.unknownCoreRun === true
       || error?.message === "tmux possible-unrecorded-allocation" || error?.message === "tmux allocation reused source pane" || error?.message === "tmux split changed source container" || error?.message === "cmux possible-unrecorded-allocation" || error?.message === "cmux allocation reused source surface") await riskAndFail(i.runId);
     else await status(i.runId, "failed", "allocation-failed");
     return;
   }
-  const candidate = i.terminalMode === "cmux-pane"
+  const { mode: _mode, ...native } = target;
+  const candidate = i.terminalMode === "herdr-core"
+    ? { version: 2, runId: i.runId, terminalMode: i.terminalMode, target: native, allocatedAt: now() }
+    : i.terminalMode === "cmux-pane"
     ? { version: protocolVersion, runId: i.runId, terminalMode: i.terminalMode,
       ...(Object.hasOwn(i, "layout") ? { layout: i.layout, placement: i.placement, container: { kind: "cmux-pane", workspaceId: target.workspaceId, paneId: target.paneId }, control: i.control } : {}),
       target: { workspaceId: target.workspaceId, surfaceId: target.surfaceId, paneId: target.paneId }, allocatedAt: now() }
@@ -1241,7 +1282,10 @@ async function main() {
       return;
     }
     const winnerTarget = targetFromAllocation(winner);
-    if (!sameTarget(target, winnerTarget) && !await rollback(target, i)) { await riskAndFail(i.runId); return; }
+    if (!sameTarget(target, winnerTarget)) {
+      const rolledBack = await rollback(target, i);
+      if (!rolledBack || i.terminalMode === "herdr-core") { await riskAndFail(i.runId); return; }
+    }
     durable = winner;
     target = winnerTarget;
   }
@@ -1331,12 +1375,12 @@ async function verifyTmuxGateTarget(a, intentRecord) {
   current.sort(order); expected.sort(order);
   return JSON.stringify(current) === JSON.stringify(expected);
 }
-async function verifyGate() {
-  // The staged process is independently invoked by tmux. Re-establish every
+async function verifyGate(core = false) {
+  // The terminal backend invokes this staged verifier independently. Bind
   // immutable authority in order before it is allowed to inspect a target.
   try { await validateRunAuthority(); } catch { return; }
   const i = intent(await readExact(p("launch-intent.json")));
-  if (!i) return;
+  if (!i || core !== (i.terminalMode === "herdr-core")) return;
   backendMode = i.terminalMode;
   protocolVersion = i.version;
   if (i.version === 3) {
@@ -1370,6 +1414,10 @@ async function verifyGate() {
       // Revalidate the selected executable immediately before the winning target
       // is probed; then probe only the strict winning allocation and its mode.
       if (regularFile(i.backendPath, true) !== backendPath) return;
+      if (a.terminalMode === "herdr-core") {
+        return await verifyHerdrCoreGateTarget(a.target) && processStartedAt(i.parentPid) === i.parentStartedAt
+          && regularFile(wrapper, true) === wrapper;
+      }
       if (a.terminalMode === "cmux-pane" ? !await verifyCmuxGateTarget(a) : !await verifyTmuxGateTarget(a, i)) return;
       // Preserve a constrained bootstrap environment; the wrapper sources the
       // private explicit environment artifact before execing Pi.
@@ -1428,9 +1476,11 @@ async function verifyHerdrDirectGate() {
   }
 }
 const verifyGateMode = process.argv.includes("--verify-gate");
+const verifyCoreGateMode = process.argv.includes("--verify-core-gate");
 const verifyHerdrDirectGateMode = process.argv.includes("--verify-herdr-direct-gate");
 try {
   if (verifyHerdrDirectGateMode) await verifyHerdrDirectGate();
+  else if (verifyCoreGateMode) process.exitCode = await verifyGate(true) === true ? 0 : 2;
   else if (verifyGateMode) await verifyGate(); else await main();
 } finally {
   cmuxManager?.close();
@@ -1439,4 +1489,4 @@ try {
 // The allocation broker is a one-shot process. Explicit exit prevents a
 // transport implementation detail from extending its lifetime; all durable
 // publications above are awaited and fsync-complete before this point.
-if (!verifyGateMode && !verifyHerdrDirectGateMode) process.exit(process.exitCode ?? 0);
+if (!verifyGateMode && !verifyCoreGateMode && !verifyHerdrDirectGateMode) process.exit(process.exitCode ?? 0);

@@ -248,7 +248,7 @@ test("all request variants mark background explicitly, retain task previews and 
 });
 
 test("partial/final/restored inline and pane aggregates share compact limits and count hidden failures", () => {
-  for (const mode of ["parallel", "chain"] as const) for (const terminal of ["inline", "tmux-pane", "cmux-pane", "herdr-pane"] as const) {
+  for (const mode of ["parallel", "chain"] as const) for (const terminal of ["inline", "tmux-pane", "cmux-pane", "herdr-pane", "herdr-core"] as const) {
     const value = details(mode, terminal);
     const registry = new InlinePresentationRegistry();
     if (terminal === "inline") registry.capture("call", value, { retainAuthoritativeResults: true });

@@ -1,6 +1,6 @@
 {
   "name": "@mjakl/pi-subagent",
-  "version": "2026.1212.1",
+  "version": "2026.1223.1",
   "description": "Subagent extension for Pi coding agent. Delegate tasks to specialized agents. Local editable fork.",
   "type": "module",
   "main": "index.ts",
@@ -105,6 +105,6 @@
     "bun": ">=1.4.2"
   },
   "dependencies": {
-    "@pi/presence": "github:spi-ca/pi-presence#v2-20261013-1"
+    "@pi/presence": "github:spi-ca/pi-presence#v2-20261223-1"
   }
 }

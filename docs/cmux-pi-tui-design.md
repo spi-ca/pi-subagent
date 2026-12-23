@@ -8,22 +8,23 @@
 
 ## 1. 결론
 
-현재 terminal mode는 다음 네 가지다.
+현재 terminal mode는 다음 다섯 가지다. [Herdr Core](./configuration.md#herdr-core)는 별도 구조화 API를 사용하며 아래의 legacy Herdr pane 설계와 구별한다.
 
 ```ts
-export type TerminalMode = "inline" | "cmux-pane" | "tmux-pane" | "herdr-pane";
+export type TerminalMode = "inline" | "cmux-pane" | "tmux-pane" | "herdr-pane" | "herdr-core";
 ```
 
 자동 선택 우선순위는 다음과 같다.
 
 ```text
-CMUX_WORKSPACE_ID + CMUX_SURFACE_ID → cmux-pane
-HERDR_ENV + HERDR_SOCKET_PATH + IDs → herdr-pane
-TMUX + TMUX_PANE                   → tmux-pane
-그 외                              → inline
+검증된 HC_TERMINAL_ID + HC_TERMINAL_SOCKET    → herdr-core
+CMUX_WORKSPACE_ID + CMUX_SURFACE_ID            → cmux-pane
+HERDR_ENV + HERDR_SOCKET_PATH + IDs (Core 아님) → herdr-pane
+TMUX + TMUX_PANE                               → tmux-pane
+그 외                                          → inline
 ```
 
-`cmux-pane`, `tmux-pane`, `herdr-pane`은 같은 parent-owned interactive lifecycle 모델을 사용한다. Herdr `auto`는 focus를 바꾸지 않는 child별 새 tab의 strict root pane을 할당하고, `split`은 기존 오른쪽 split 호환 경로를 사용한다.
+`cmux-pane`, `tmux-pane`, `herdr-pane`, `herdr-core`는 같은 parent-owned interactive lifecycle 모델을 사용한다. Herdr `auto`는 focus를 바꾸지 않는 child별 새 tab의 strict root pane을 할당하고, `split`은 기존 오른쪽 split 호환 경로를 사용한다.
 
 - 별도 terminal pane/surface에서 실제 interactive `pi` 실행
 - child stdout을 부모 결과 channel로 사용하지 않음
@@ -132,7 +133,7 @@ interactive child pi
 
 ```ts
 interface InteractivePaneBackend {
-  mode: "cmux-pane" | "tmux-pane" | "herdr-pane";
+  mode: "cmux-pane" | "tmux-pane" | "herdr-pane" | "herdr-core";
   availabilityError(env?): string | null;
   /** @deprecated direct-call compatibility; runAgent는 broker를 사용한다. */
   launch(options): Promise<InteractivePaneHandle>;
@@ -150,10 +151,11 @@ handle은 backend identity를 보존하는 discriminated union이다.
 type InteractivePaneHandle =
   | { mode: "cmux-pane"; native: CmuxSurfaceHandle }
   | { mode: "tmux-pane"; native: TmuxPaneHandle }
-  | { mode: "herdr-pane"; native: HerdrPaneHandle };
+  | { mode: "herdr-pane"; native: HerdrPaneHandle }
+  | { mode: "herdr-core"; native: HerdrCoreTarget };
 ```
 
-snapshot 의미는 세 backend에서 동일하다.
+snapshot 의미는 네 interactive backend에서 동일하다.
 
 ```ts
 interface InteractivePaneSnapshot {

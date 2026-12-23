@@ -168,7 +168,7 @@ managed profile이 agent 또는 inherited `--tools`의 extension-owned tool이�
 
 부모 CLI의 `--api-key` 값은 child argv에 그대로 전달하지 않습니다. 명시한 parent `--provider`, fully-qualified parent model, 또는 허용된 agent model에서 provider를 결정해 provider별 API-key 환경 변수로 매핑하고 private agent-dir overlay를 통해 전달합니다. parent provider와 parent/child model provider가 충돌하거나 provider가 없거나 지원 매핑이 없으면 key 전달을 생략하고 경고하며, 기존 provider별 환경 변수나 다른 auth는 그대로 사용할 수 있습니다. user agent model은 provider hint로 사용할 수 있지만 project agent model은 현재 exact project root가 신뢰된 경우에만 사용합니다. 확실한 상속이 필요하면 지원되는 `--provider` 또는 `provider/model` 형식의 `--model`을 명시하고 서로 일치시키세요.
 
-Generic presence는 별도 설정 항목이 아닙니다. root parent만 shared [`@pi/presence` protocol (v2-20261013-1)](https://github.com/spi-ca/pi-presence/tree/v2-20261013-1) producer를 만들고 nested child는 만들지 않습니다. `PI_CMUX_PRESENCE_*` 전달이나 child별 presence policy는 지원하지 않습니다. 이 observer 출력은 `pi-subagent.json`, CLI flag 또는 `subagent` tool field로 제어하지 않으며 실행·취소·lease·reaper·cleanup authority를 바꾸지 않습니다. [`pi-subagent presence projection`](./pi-cmux-presence-integration.md)을 참고하세요.
+Generic presence는 별도 설정 항목이 아닙니다. root parent만 shared [`@pi/presence` protocol (v2-20261223-1)](https://github.com/spi-ca/pi-presence/tree/v2-20261223-1) producer를 만들고 nested child는 만들지 않습니다. `PI_CMUX_PRESENCE_*` 전달이나 child별 presence policy는 지원하지 않습니다. 이 observer 출력은 `pi-subagent.json`, CLI flag 또는 `subagent` tool field로 제어하지 않으며 실행·취소·lease·reaper·cleanup authority를 바꾸지 않습니다. [`pi-subagent presence projection`](./pi-cmux-presence-integration.md)을 참고하세요.
 
 ## 컨텍스트 모드
 
@@ -185,12 +185,13 @@ Generic presence는 별도 설정 항목이 아닙니다. root parent만 shared 
 
 확장은 현재 환경에 따라 다음 우선순위로 실행 방식을 선택합니다.
 
-1. `CMUX_WORKSPACE_ID`와 `CMUX_SURFACE_ID`가 모두 canonical UUID이면 `cmux-pane`
-2. `HERDR_ENV=1`과 absolute `HERDR_SOCKET_PATH`, non-control `HERDR_WORKSPACE_ID`/`HERDR_TAB_ID`/`HERDR_PANE_ID`가 있으면 `herdr-pane`
-3. `TMUX`가 canonical socket/server/session 형식이고 `TMUX_PANE`이 canonical `%N`이면 `tmux-pane`
-4. 그 외 환경에서는 `inline`
+1. `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET`의 로컬 관리 터미널과 호출 프로세스 소속을 실제 Core API로 검증하면 `herdr-core`
+2. `CMUX_WORKSPACE_ID`와 `CMUX_SURFACE_ID`가 모두 canonical UUID이면 `cmux-pane`
+3. Core 터미널 식별 변수가 없고 `HERDR_ENV=1`과 absolute `HERDR_SOCKET_PATH`, non-control `HERDR_WORKSPACE_ID`/`HERDR_TAB_ID`/`HERDR_PANE_ID`가 있으면 `herdr-pane`
+4. `TMUX`가 canonical socket/server/session 형식이고 `TMUX_PANE`이 canonical `%N`이면 `tmux-pane`
+5. 그 외 환경에서는 `inline`
 
-`PI_SUBAGENT_TERMINAL_MODE=inline|cmux-pane|tmux-pane|herdr-pane`는 auto-detection보다 우선합니다. 잘못된 값은 무시하고 안전한 auto-detection을 유지하며 Windows는 항상 `inline`입니다.
+`PI_SUBAGENT_TERMINAL_MODE=inline|cmux-pane|tmux-pane|herdr-pane|herdr-core`는 auto-detection보다 우선합니다. 잘못된 값은 무시하고 안전한 auto-detection을 유지하며 Windows는 항상 `inline`입니다.
 
 ### Interactive pane layout
 
@@ -215,7 +216,7 @@ PI_SUBAGENT_PANE_LAYOUT=split pi
 PI_SUBAGENT_PANE_LAYOUT must be exactly "auto" or "split" (received ...).
 ```
 
-해석된 값은 child 환경의 `PI_SUBAGENT_PANE_LAYOUT`로 명시적으로 전달되므로 nested child도 부모의 정책을 그대로 상속합니다.
+해석된 값은 child 환경의 `PI_SUBAGENT_PANE_LAYOUT`로 명시적으로 전달되므로 nested child도 부모의 정책을 그대로 상속합니다. Herdr Core는 화면을 배치하지 않으므로 두 값 모두 독립 child 터미널을 엽니다.
 
 | 값 | cmux | tmux | Herdr |
 | --- | --- | --- | --- |
@@ -246,6 +247,14 @@ cmux를 감지했지만 socket owner/mode/inode, authorization, API/app version 
 managed child의 출력·지시는 항상 untrusted로 취급하지만, child 프로세스는 부모와 같은 UID의 협력 peer이며 hostile sandbox 경계가 아닙니다. `0700`/`0600`, no-symlink, no-replace publication은 다른 UID, 경로 경쟁·교체와 실수로 인한 교체를 막는 장치이지 악의적인 same-UID 코드의 관찰·변조를 막지 않습니다. 이 경계는 public `detached-ownership.json` promotion marker와 reaper 판단에도 그대로 적용됩니다. hostile child를 견뎌야 하면 별도 UID 또는 mandatory MAC sandbox와 좁은 IPC를 사용하세요. 그것이 불가능하면 managed mode와 durable promotion을 사용하지 마세요. 구현 artifact의 상세는 [cmux/tmux 설계](./cmux-pi-tui-design.md#82-저장-위치-권한-artifact)를 참고하세요.
 
 버전 정책의 tmux **최소 지원 문턱**은 stable `>=3.7a`입니다. 이는 `tmux-control-v1` parser fixture가 capture한 `3.7b` baseline 및 2026-07-21의 exact `3.7b` historical PASS와 구별됩니다. 즉 `3.7b` fixture/output 계약은 strict하게 유지하지만 production gate의 minimum을 `3.7b`로 올려 해석하지 않습니다. Pi와 cmux 문턱은 각각 stable `>=0.80.10`, `>=0.64.20`입니다. 기존 `--version`, control handshake/identify, tmux gate probe 결과만 재사용하므로 추가 probe command나 handshake를 만들지 않습니다. cmux control record와 gated tmux V3 `transport-gate.json`에는 minimum 문자열 대신 실제 감지 버전을 기록하고(V2 safe path는 minimum을 검사하지만 별도 version artifact를 남기지 않음), executable·socket·server·app identity generation이 바뀌면 캐시된 판정도 재사용하지 않습니다. 버전 문턱과 별개로 API family, capability, fixture, parser와 output 계약은 strict하게 유지합니다.
+
+### Herdr Core
+
+`herdr-core`는 기존 Herdr의 `herdr-pane`과 다른 backend입니다. Linux/macOS의 로컬 Herdr Core 관리 터미널에서 Pi를 실행하면 자동으로 선택되며, 관리 터미널 안에서 `PI_SUBAGENT_TERMINAL_MODE=herdr-core pi`로 명시할 수도 있습니다. `herdr-core` 실행 파일의 존재 또는 `HC_SESSION`/`HC_SOCKET`만으로는 선택하지 않습니다. `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET`, owner-only Unix socket, Core ID·protocol generation 1, `terminal.get`의 실제 터미널 및 root PID에 대한 현재 Pi 프로세스의 소속을 확인합니다. 명시 선택 후 검증에 실패하면 오류를 반환하며 기존 Herdr나 inline으로 실행하지 않습니다. 기존 Herdr 식별 값이 상속됐더라도 Core 환경에서는 `herdr-pane`을 사용할 수 없습니다.
+
+Core `0.1.23`의 구조화 API(`herdr-core schema --json`) 기준으로, broker가 `terminal.run`에 정확한 parent ID와 staging argv를 전달합니다. 프런트엔드, CLI 실행, pane/tab 명령, task 문자열을 담은 인자·label을 사용하지 않습니다. 작업은 private 파일로 전달되며 child Pi는 immutable launch gate가 검증된 뒤에만 시작합니다. 결과·steering·promotion은 기존 Pi session/인증 lifecycle/ownership 계약을 사용합니다. Core의 부모 종료 동작이 Pi의 lease나 promotion을 대신하지 않도록 실제 parent 연결은 유지하되 `outlive_parent`를 설정합니다. `/subagents focus`는 지원하지 않으며, `/subagents details <run-id>`에 표시되는 터미널 ID로 같은 Core 세션에서 `herdr-core attach <terminal-id>`를 사용할 수 있습니다.
+
+취소는 인증된 child abort를 먼저 요청합니다. 종료가 확인되지 않으면 parent의 completion fence 또는 reaper의 정리 권한 아래에서만 Core ID·socket generation·parent/child 관계·생성 시각·정확한 root PID/start tuple을 다시 확인해 해당 PID에 한해 종료 신호를 보냅니다. Core가 종료한 터미널을 자동 제거하도록 설정합니다. 이름으로 해석될 수 있는 ID에 `terminal.kill`·`terminal.rm`·키 입력을 보내지 않으며, socket 교체·응답 유실·identity 불일치는 부재가 아니라 recovery 대상으로 남깁니다. 응답을 잃은 allocation은 재시도하거나 이름/label로 찾아 닫지 않습니다.
 
 ### Herdr pane
 

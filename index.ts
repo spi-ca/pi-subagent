@@ -46,6 +46,8 @@ import { settleWithUnrefTimeout } from "./src/core/async-settle.js";
 import { buildForkBranchSourceJsonl } from "./src/core/fork-session.js";
 import { SubagentOutputSchema, withSubagentStructuredContent } from "./src/core/structured-result.js";
 import { parseHerdrEnvironment } from "./src/core/herdr-environment.js";
+import { resolveInteractiveTerminalMode } from "./src/runtime/interactive-pane.js";
+import { resolveHerdrCoreSource } from "./src/runtime/herdr-core.mjs";
 import { probeHerdrReadiness } from "./src/runtime/herdr.js";
 import { ParentReportAdmission, registerParentReportHooks, PARENT_REPORT_CUSTOM_TYPE } from "./src/runtime/parent-report.js";
 import { createParentReportRenderer } from "./src/ui/parent-report-render.js";
@@ -125,8 +127,10 @@ import {
   DEFAULT_DELEGATION_MODE,
   DEFAULT_TERMINAL_MODE,
   SUBAGENT_TOOL_LABEL,
+  SUBAGENT_TERMINAL_MODE_ENV,
   emptyUsage,
   getDefaultTerminalModeFromEnv,
+  hasHerdrCoreIdentityMarkers,
   isInsideCmux,
   isInsideTmux,
   isResultError,
@@ -787,7 +791,14 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (command.kind === "doctor") {
-          const terminal = getDefaultTerminalModeFromEnv();
+          const terminal = await resolveInteractiveTerminalMode();
+          const hasCoreFields = hasHerdrCoreIdentityMarkers();
+          let coreReady = false;
+          if (hasCoreFields) {
+            coreReady = terminal === "herdr-core" && process.env[SUBAGENT_TERMINAL_MODE_ENV] !== "herdr-core";
+            if (!coreReady) coreReady = Boolean(await resolveHerdrCoreSource());
+          }
+          const readiness = hasCoreFields ? null : await probeHerdrReadiness();
           const hasCmuxFields = process.env.CMUX_WORKSPACE_ID !== undefined || process.env.CMUX_SURFACE_ID !== undefined;
           const hasHerdrFields = HERDR_IDENTITY_ENV_NAMES.some((name) => process.env[name] !== undefined);
           const hasTmuxFields = process.env.TMUX !== undefined || process.env.TMUX_PANE !== undefined;
@@ -798,7 +809,8 @@ export default function (pi: ExtensionAPI) {
             `terminal: ${terminal}`,
             `cmux identity: ${hasCmuxFields ? isInsideCmux() ? "valid" : "invalid" : "not present"}`,
             `herdr identity: ${hasHerdrFields ? parseHerdrEnvironment() ? "valid" : "invalid" : "not present"}`,
-            "herdr readiness: checking",
+            `herdr readiness: ${readiness ? readiness.ready ? "ready" : `not-ready (${readiness.category})` : "not probed under Core"}`,
+            `herdr-core identity: ${hasCoreFields ? coreReady ? "verified" : "unverified" : "not present"}`,
             `tmux identity: ${hasTmuxFields ? isInsideTmux() ? "valid" : "invalid" : "not present"}`,
             `layout: ${interactivePaneLayout}`,
             `child policy: ${resolveManagedChildPolicy()}`,
@@ -811,10 +823,6 @@ export default function (pi: ExtensionAPI) {
             `pi-cmux metadata: ${piCmuxTool || piCmuxCommand ? "possibly detected (registry name only)" : "not observable"}`,
             "control readiness: validated per interactive launch (no doctor probe)",
           ];
-          // The probe is observation-only and deliberately exposes only its
-          // bounded category, never Herdr identities or socket paths.
-          const readiness = await probeHerdrReadiness();
-          lines[3] = `herdr readiness: ${readiness.ready ? "ready" : `not-ready (${readiness.category})`}`;
           ctx.ui.notify(`Subagents · session-local diagnostics\n${lines.join("\n")}`, "info");
           return;
         }
@@ -849,6 +857,7 @@ export default function (pi: ExtensionAPI) {
             `${run.agent} · interactive · ${formatInteractiveOwnershipForUx(run.ownership)}`,
             `- run: ${run.runId}`,
             `- backend: ${run.backend}${run.placement ? `/${run.placement}` : ""}`,
+            ...(run.coreTerminalId ? [`- Herdr Core terminal: ${run.coreTerminalId}`] : []),
             `- ownership: ${run.ownership}`,
             `- depth: ${run.depth}`,
             `- Job elapsed: ${durationText(elapsed)}`,
@@ -1444,7 +1453,6 @@ export default function (pi: ExtensionAPI) {
         // observe a later parent-session thinking change.
         const parentThinkingLevel = ctx?.thinkingLevel;
         const invocationDiagnosticGeneration = reaperDiagnosticGeneration;
-        const terminalMode = getDefaultTerminalModeFromEnv();
         const rawValidationError = validateSubagentInvocation(params);
         if (rawValidationError) throw new Error(formatSubagentInvocationValidationError(rawValidationError));
         const failOperational = (
@@ -1578,6 +1586,9 @@ export default function (pi: ExtensionAPI) {
             details: backgroundJobStatusListDetails(cancellation.cancelled, "cancel-list"),
           };
         }
+
+        const terminalMode = await resolveInteractiveTerminalMode();
+        if (!canStartInvocation()) failOperational("runtime-policy", "The parent session changed before subagent launch.");
 
         const trustedProjectAtStart = isProjectTrustedForSession(projectAgentsDir);
         const untrustedProjectAgents = trustedProjectAtStart ? [] : discoverForSession(ctx.cwd, "project", { metadataOnly: true }).agents;

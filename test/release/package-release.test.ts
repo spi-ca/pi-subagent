@@ -18,9 +18,9 @@ const PI_CORE_DEPENDENCIES = {
 const PI_GRAPH_PACKAGE_NAME = /^@earendil-works\/(?:pi-[a-z0-9][a-z0-9._-]*|chord)$/;
 const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const CLEAN_CHECKOUT_DEV_DEPENDENCIES = { typebox: "1.1.38" } as const;
-const PRESENCE_RELEASE_TAG = "v2-20261013-1";
-const PRESENCE_TAG_OBJECT = "6973b0bb803a92f76be1f694ec953e934729e351";
-const PRESENCE_RELEASE_COMMIT = "328d34c497c52445c4d3de5a76a8262865669aab";
+const PRESENCE_RELEASE_TAG = "v2-20261223-1";
+const PRESENCE_TAG_OBJECT = "37bf62ee462dd75f1b2927e7ce95ab515d5f088f";
+const PRESENCE_RELEASE_COMMIT = "6c8c6c4ee3e3100d8712830741f04b79129a29b8";
 const PRESENCE_DEPENDENCY = `github:spi-ca/pi-presence#${PRESENCE_RELEASE_TAG}`;
 const PRESENCE_LOCK_RESOLUTION = PRESENCE_TAG_OBJECT.slice(0, 7);
 
@@ -65,7 +65,7 @@ function packedPaths(): string[] {
 describe("release packaging and live acceptance workflow", () => {
   test("publishes a matching stable package changelog heading", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-    assert.equal(manifest.version, "2026.1212.1");
+    assert.equal(manifest.version, "2026.1223.1");
     assert.ok(manifest.files.includes("CHANGELOG.md"));
     const changelog = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
     assert.equal(changelog.match(/^## \[([^\]]+)\]$/m)?.[1], manifest.version);

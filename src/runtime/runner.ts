@@ -71,8 +71,10 @@ import {
   type HerdrPaneSubscription,
   type HerdrAgentWaitObserver,
 } from "./herdr.js";
+import { closeHerdrCoreTerminal, inspectHerdrCoreTerminal, isHerdrCoreChildOfTarget, resolveHerdrCoreSource, type HerdrCoreTarget } from "./herdr-core.mjs";
 import {
   getInteractivePaneBackend,
+  type InteractivePaneMode,
   type InteractivePaneBackend,
   type InteractivePaneHandle,
 } from "./interactive-pane.js";
@@ -378,6 +380,7 @@ const POLL_INTERVAL_MS = 100;
 const INTERACTIVE_PANE_POLL_INTERVAL_MS = 250;
 /** Herdr only inspects on authority wakeups while subscribed; degraded probes back off. */
 const HERDR_DEGRADED_WATCHDOG_MIN_MS = 5_000;
+const HERDR_CORE_INSPECT_INTERVAL_MS = 1_000;
 const HERDR_DEGRADED_WATCHDOG_MAX_MS = 30_000;
 const INTERACTIVE_REAPER_VALIDATION_CONCURRENCY = 8;
 const INTERACTIVE_CHILD_START_GRACE_MS = 5_000;
@@ -456,8 +459,9 @@ export interface InteractiveRunUxSnapshot {
   invocationId?: string;
   agent: string;
   depth: number;
-  backend: "cmux-pane" | "tmux-pane" | "herdr-pane";
+  backend: InteractivePaneMode;
   placement?: string;
+  coreTerminalId?: string;
   ownership: InteractiveRunOwnership;
   startedAt: number;
   updatedAt: number;
@@ -891,6 +895,7 @@ function watchDetachedInteractiveRunForRetirement(run: ActiveInteractiveRun, ini
           // after the per-run FIFO predecessor, never while holding the global fence.
           const confirmed = await run.backend.inspect(run.handle).catch(() => undefined);
           if (!await isAuthorized() || confirmed?.exists !== false) return;
+          if (run.handle.mode === "herdr-core" && !await hasHerdrCoreRunExitProof(run.handle.native, run.paths!, run.runId)) return;
           // Detached ownership and completion authority must never be silently
           // collapsed by this observer; retain the candidate for reaper review.
           const completion = await readBrokerArtifact(run.paths!.completionPath);
@@ -1451,6 +1456,7 @@ function interactiveSnapshot(run: ActiveInteractiveRun): InteractiveRunUxSnapsho
     depth: run.depth,
     backend: run.backend.mode,
     ...(run.handle.placement ? { placement: run.handle.placement.placement } : {}),
+    ...(run.handle.mode === "herdr-core" ? { coreTerminalId: run.handle.native.terminalId } : {}),
     ownership: run.ownership,
     startedAt: run.startedAt,
     updatedAt: run.updatedAt,
@@ -1970,10 +1976,9 @@ async function interruptActiveInteractiveRunWithoutWinner(options: {
       // global fence. This operation's FIFO slot still prevents a later exact
       // target mutation from overtaking it.
       if (current.paths && (await readBrokerArtifact(current.paths.completionPath)).outcome !== "missing") return false;
-      // Direct Herdr tabs have no parent-side pane mutation authority. Ask the
-      // authenticated bridge to abort/write completion/shutdown; unavailable
-      // control deliberately retains recovery state for its lease fallback.
-      if (current.handle.mode === "herdr-pane" && current.handle.placement?.placement === "herdr-new-tab") {
+      // Core and direct Herdr tabs use authenticated cooperative abort first.
+      // Terminal input is not cancellation authority for either backend.
+      if (current.handle.mode === "herdr-core" || (current.handle.mode === "herdr-pane" && current.handle.placement?.placement === "herdr-new-tab")) {
         return lifecycleEventServer?.requestAbort(options.runId) ?? false;
       }
       const interrupt = current.backend.interrupt(current.handle).catch(() => false);
@@ -2039,6 +2044,7 @@ async function releaseActiveInteractiveRunAfterWinner(options: {
         if (!absent && options.completion) watchCompletedHerdrDirectRunForRetirement(current, options.completion);
         return absent;
       }
+      if (current.handle.mode === "herdr-core" && !winner) return false;
       return await current.release(options.force).catch(() => false);
     });
   });
@@ -2057,9 +2063,14 @@ export async function releaseRegisteredInteractiveRun(runId: string, force = fal
 export function registerCommittedInteractiveRun(
   run: { runId: string; invocationId?: string; backend: InteractivePaneBackend; /** Active-only UX transport resolver; lifecycle and cleanup retain `backend`. */ uxBackend?: () => InteractivePaneBackend | null; handle: InteractivePaneHandle; paths?: RunArtifactPaths; agent?: string; depth?: number; focusSupported?: boolean; release?: () => Promise<boolean>; treePermitLease?: Pick<TreePermitLease, "detachBoundChild">; sessionIdentity?: SessionFileIdentity; sessionResultStartOffset?: number; applyCompletionWinner?: (completion: CompletionRecord) => Promise<boolean>; stopLeaseWriterAndDrain?: () => Promise<boolean | void>; publishParentCompletion?: ActiveInteractiveRun["publishParentCompletion"]; generation: number },
 ): boolean {
-  const underlyingRelease = run.release ?? (() => closeInteractiveTarget(run.backend, run.handle));
   const now = Date.now();
   const active = {} as ActiveInteractiveRun;
+  const underlyingRelease = run.handle.mode === "herdr-core" ? async () => {
+    if (run.handle.mode !== "herdr-core" || !run.paths) return false;
+    return await closeCommittedHerdrCoreRun(run.handle.native, run.paths, run.runId,
+      async () => await withInteractiveFenceMutex(() => activeInteractiveRuns.get(run.runId) === active
+        && (active.ownership === "managed" || active.ownership === "kept")));
+  } : run.release ?? (() => closeInteractiveTarget(run.backend, run.handle));
   Object.assign(active, {
     runId: run.runId, ...(run.invocationId === undefined ? {} : { invocationId: run.invocationId }), backend: run.backend, ...(run.uxBackend ? { uxBackend: run.uxBackend } : {}), handle: run.handle, ...(run.paths ? { paths: run.paths } : {}),
     agent: sanitizeInteractivePreview(run.agent, 96) ?? "unknown", depth: Number.isSafeInteger(run.depth) && (run.depth ?? -1) >= 0 ? run.depth! : 0,
@@ -2141,6 +2152,53 @@ export function unregisterCommittedInteractiveRun(runId: string, targetConfirmed
   }
 }
 
+type HerdrCoreChildEvidence = { kind: "child"; pid: number; startedAt: number } | { kind: "gated" | "unknown" };
+
+async function readHerdrCoreChildEvidence(paths: RunArtifactPaths, runId: string): Promise<HerdrCoreChildEvidence> {
+  const stateArtifact = await readBrokerArtifact(paths.statePath);
+  const state = stateArtifact.outcome === "valid" ? parseRunState(stateArtifact.value, runId) : null;
+  if (state && state.sequence >= 1 && state.childPid !== undefined && state.childStartedAt !== undefined
+    && Number.isSafeInteger(state.childStartedAt)) return { kind: "child", pid: state.childPid, startedAt: state.childStartedAt };
+  // Only a gate that never opened proves no child without a durable PID/start
+  // tuple. In particular a missing/malformed state after gate is not absence.
+  const neverStarted = stateArtifact.outcome === "missing" || (state?.sequence === 0 && state.phase === "starting" && state.childPid === undefined);
+  if (neverStarted && (await readBrokerArtifact(paths.launchGatePath)).outcome === "missing") return { kind: "gated" };
+  return { kind: "unknown" };
+}
+
+async function hasHerdrCoreRunExitProof(target: HerdrCoreTarget, paths: RunArtifactPaths, runId: string,
+  expectedChild?: Extract<HerdrCoreChildEvidence, { kind: "child" }>): Promise<boolean> {
+  if ((await inspectHerdrCoreTerminal(target))?.exists !== false
+    || classifyParentProcessIdentity(target.rootPid, target.rootStartedAt) !== "dead") return false;
+  const child = await readHerdrCoreChildEvidence(paths, runId);
+  if (expectedChild && (child.kind !== "child" || child.pid !== expectedChild.pid || child.startedAt !== expectedChild.startedAt)) return false;
+  return child.kind === "gated" || child.kind === "child" && classifyParentProcessIdentity(child.pid, child.startedAt) === "dead";
+}
+
+async function closeCommittedHerdrCoreRun(target: HerdrCoreTarget, paths: RunArtifactPaths, runId: string,
+  authorize: () => Promise<boolean>): Promise<boolean> {
+  try { await assertSafeRunArtifactPaths(paths); } catch { return false; }
+  const child = await readHerdrCoreChildEvidence(paths, runId);
+  if (child.kind === "child") {
+    // Terminate Pi before its wrapper. Root loss can reparent Pi; without
+    // exact live ancestry we have no authority to signal that process.
+    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+      if (classifyParentProcessIdentity(child.pid, child.startedAt) === "dead") break;
+      if ((await inspectHerdrCoreTerminal(target))?.exists !== true) break;
+      const fresh = await readHerdrCoreChildEvidence(paths, runId);
+      if (fresh.kind !== "child" || fresh.pid !== child.pid || fresh.startedAt !== child.startedAt) return false;
+      if (!await authorize() || !isHerdrCoreChildOfTarget(target, child.pid, child.startedAt)) break;
+      try { process.kill(child.pid, signal); } catch { /* still require exact exit proof */ }
+      await delay(signal === "SIGTERM" ? 250 : 100);
+    }
+    if (classifyParentProcessIdentity(child.pid, child.startedAt) !== "dead") return false;
+  }
+  // The low-level close proves only the terminal root. Re-read the durable
+  // child evidence even when the root was already absent on entry.
+  if (!await closeHerdrCoreTerminal(target, authorize)) return false;
+  return await hasHerdrCoreRunExitProof(target, paths, runId, child.kind === "child" ? child : undefined);
+}
+
 export async function closeInteractiveTarget(
   backend: InteractivePaneBackend,
   handle: InteractivePaneHandle,
@@ -2156,6 +2214,8 @@ export async function closeInteractiveTarget(
     advanceTopologyMutationGeneration();
     return snapshot !== undefined && snapshot.exists === false;
   };
+  // A Core terminal handle alone cannot prove exit of the durable Pi child.
+  if (handle.mode === "herdr-core") return false;
   // The per-backend FIFO lock is held from source preflight through committed
   // gate handoff. Do not let an exact target close race that window; detached
   // broker/reaper authority remains process-independent.
@@ -2596,7 +2656,7 @@ export async function reapStaleInteractiveRuns(options: {
     if (options.signal?.aborted) return null;
     return await acquireRunCleanupClaim({ runDir: paths.runDir, runId, rootLock, expectedOwners: owners, now: reaperNow(), classifyOwner: cleanupOwnerStatus });
   };
-  const cleanupV2Allocation = async (allocation: NonNullable<ReturnType<typeof parseAllocationRecordV2>>, run: BackendCommandRunner, authorizeMutation: () => Promise<boolean>): Promise<boolean> => {
+  const cleanupV2Allocation = async (allocation: NonNullable<ReturnType<typeof parseAllocationRecordV2>>, paths: RunArtifactPaths, run: BackendCommandRunner, authorizeMutation: () => Promise<boolean>): Promise<boolean> => {
     if (allocation.terminalMode === "cmux-pane") {
       const handle = { workspaceId: allocation.target.workspaceId, surfaceId: allocation.target.surfaceId };
       if (options.signal?.aborted || !await authorizeMutation()) return false;
@@ -2620,6 +2680,10 @@ export async function reapStaleInteractiveRuns(options: {
       if (options.signal?.aborted || !await authorizeMutation()) return false;
       await closeHerdrPane(handle).catch(() => false);
       return (await inspectHerdrPane(handle).catch(() => undefined))?.exists === false;
+    }
+    if (allocation.terminalMode === "herdr-core") {
+      return await closeCommittedHerdrCoreRun(allocation.target, paths, allocation.runId,
+        async () => await authorizeMutation() && !options.signal?.aborted);
     }
     const generationIsCurrent = options.isTmuxGenerationCurrent ?? isTmuxGenerationCurrent;
     if (!hasTmuxGeneration(allocation.target)
@@ -2917,6 +2981,11 @@ export async function reapStaleInteractiveRuns(options: {
         if (!hasHerdrSocketGeneration(promoted.allocation.target)) return "unknown";
         const snapshot = await inspectHerdrPane({ ...promoted.allocation.target, socketDev: promoted.allocation.target.generation.socketDev, socketIno: promoted.allocation.target.generation.socketIno }).catch(() => undefined);
         return snapshot === undefined ? "unknown" : snapshot.exists ? "live" : "absent";
+      }
+      if (promoted.allocation.terminalMode === "herdr-core") {
+        const snapshot = await inspectHerdrCoreTerminal(promoted.allocation.target);
+        if (snapshot?.exists) return "live";
+        return snapshot?.exists === false && await hasHerdrCoreRunExitProof(promoted.allocation.target, promoted.paths, promoted.runId) ? "absent" : "unknown";
       }
       const target = promoted.allocation.target;
       if (!hasTmuxGeneration(target) || !(options.isTmuxGenerationCurrent ?? isTmuxGenerationCurrent)(target.generation, target.serverPid)) return "unknown";
@@ -3260,7 +3329,7 @@ export async function reapStaleInteractiveRuns(options: {
         finally { verifier?.close(); }
       }
     } else {
-      gone = await cleanupV2Allocation(allocation as AllocationRecordV2, reaperRun, authorityIsStillQuiescent);
+      gone = await cleanupV2Allocation(allocation as AllocationRecordV2, paths, reaperRun, authorityIsStillQuiescent);
       closeReaperControl?.();
     }
     if (!await authorityIsStillQuiescent()) { outcome.skipped.push(intent.runId); continue; }
@@ -3681,10 +3750,10 @@ export function resolveBrokerRuntime(env: NodeJS.ProcessEnv = process.env): stri
 }
 
 /** Resolve an existing executable backend without classifying its provenance. */
-export function resolveBackendExecutable(mode: "cmux-pane" | "tmux-pane" | "herdr-pane", env: NodeJS.ProcessEnv = process.env): string | null {
+export function resolveBackendExecutable(mode: InteractivePaneMode, env: NodeJS.ProcessEnv = process.env): string | null {
   // Herdr is socket-native: the broker runtime is its executable provenance,
   // not a nonexistent Herdr CLI binary.
-  if (mode === "herdr-pane") return resolveBrokerRuntime(env);
+  if (mode === "herdr-pane" || mode === "herdr-core") return resolveBrokerRuntime(env);
   if (mode === "cmux-pane") {
     const configured = env[CMUX_BUNDLED_CLI_PATH_ENV]?.trim();
     if (configured) return resolveConfiguredExecutable(env, configured);
@@ -3696,7 +3765,7 @@ export function resolveBackendExecutable(mode: "cmux-pane" | "tmux-pane" | "herd
 }
 
 /** Revalidate the exact executable selected before a lifecycle operation. */
-export function resolveBackendPath(_mode: "cmux-pane" | "tmux-pane" | "herdr-pane", candidate: string): string | null {
+export function resolveBackendPath(_mode: InteractivePaneMode, candidate: string): string | null {
   return resolveRegularFile(candidate, true);
 }
 
@@ -3712,7 +3781,7 @@ const unavailableTmuxControlRunner: BackendCommandRunner = async () => ({
 
 /** Each lifecycle operation revalidates the preflight-selected executable. */
 function createBackendCommandRunner(
-  mode: "cmux-pane" | "tmux-pane" | "herdr-pane",
+  mode: InteractivePaneMode,
   backendPath: string,
   initialGeneration: ReturnType<typeof readExecutableGeneration> = readExecutableGeneration(backendPath),
 ): BackendCommandRunner {
@@ -3774,7 +3843,7 @@ async function inspectActiveInteractiveSnapshot(options: {
   const { handle, run, backendKey, generation } = options;
   const observationGeneration = topologyMutationGeneration;
   const batchGeneration = generation * 1_000_000 + observationGeneration;
-  if (handle.mode === "herdr-pane") return undefined;
+  if (handle.mode === "herdr-pane" || handle.mode === "herdr-core") return undefined;
   if (handle.mode === "cmux-pane") {
     const native = handle.native;
     const key = `cmux:${backendKey}:${native.workspaceId.toLowerCase()}`;
@@ -3861,7 +3930,7 @@ function bindInteractiveBackend(
   backendGeneration: ReturnType<typeof readExecutableGeneration>,
   transportRun?: BackendCommandRunner,
 ): InteractivePaneBackend {
-  if (backend.mode === "herdr-pane") return backend;
+  if (backend.mode === "herdr-pane" || backend.mode === "herdr-core") return backend;
   const run = transportRun ?? createBackendCommandRunner(backend.mode, backendPath, backendGeneration);
   if (backend.mode === "cmux-pane") {
     return {
@@ -5349,15 +5418,17 @@ export function signalUnixProcessTree(
   proc.kill(signal);
 }
 
-async function getProcessStartedAtWithRetry(processId: number | undefined, timeoutMs = STOPPED_BOOTSTRAP_IDENTITY_ACQUISITION_TIMEOUT_MS): Promise<number | null> {
+async function getProcessStartedAtWithRetry(processId: number | undefined, timeoutMs = STOPPED_BOOTSTRAP_IDENTITY_ACQUISITION_TIMEOUT_MS,
+  canContinue = () => true): Promise<number | null> {
   if (processId === undefined) return null;
   const deadline = Date.now() + timeoutMs;
-  while (true) {
+  while (canContinue()) {
     const startedAt = getProcessStartedAt(processId);
     if (startedAt !== null) return startedAt;
-    if (Date.now() >= deadline) return null;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (Date.now() >= deadline) break;
+    await delay(10);
   }
+  return null;
 }
 
 type StoppedProcessState = "stopped" | "running" | "dead" | "unknown";
@@ -5383,7 +5454,9 @@ function getStoppedProcessState(processId: number): StoppedProcessState {
       return state ? "running" : "unknown";
     }
     if (process.platform === "darwin") {
-      const probe = spawnSync("/bin/ps", ["-o", "stat=", "-p", String(processId)], { encoding: "utf8" });
+      const probe = spawnSync("/bin/ps", ["-o", "stat=", "-p", String(processId)], {
+        encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" }, timeout: 1_000, maxBuffer: 8 * 1024,
+      });
       if (probe.status !== 0 || probe.error) return "unknown";
       const state = String(probe.stdout).trim()[0];
       if (state === "T" || state === "t") return "stopped";
@@ -5467,9 +5540,10 @@ export async function resumeStoppedBootstrapForTest(options: {
 /** @deprecated Use resumeStoppedBootstrapForTest. */
 export const resumeStoppedProcessForTest = resumeStoppedBootstrapForTest;
 
-async function waitForStoppedProcess(processId: number, expectedStartedAt: number, timeoutMs = STOPPED_BOOTSTRAP_STOPPED_STATE_TIMEOUT_MS): Promise<boolean> {
+async function waitForStoppedProcess(processId: number, expectedStartedAt: number, timeoutMs = STOPPED_BOOTSTRAP_STOPPED_STATE_TIMEOUT_MS,
+  canContinue = () => true): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (canContinue() && Date.now() < deadline) {
     if (isStoppedProcessNow(processId, expectedStartedAt)) return true;
     if (getProcessStartedAt(processId) !== expectedStartedAt) return false;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -5477,8 +5551,8 @@ async function waitForStoppedProcess(processId: number, expectedStartedAt: numbe
   return false;
 }
 
-function signalStoppedProcess(processId: number, expectedStartedAt: number, signal: "SIGCONT" | "SIGKILL"): boolean {
-  if (!isStoppedProcessNow(processId, expectedStartedAt)) return false;
+function signalStoppedProcess(processId: number, expectedStartedAt: number, signal: "SIGCONT" | "SIGKILL", canSignal = () => true): boolean {
+  if (!isStoppedProcessNow(processId, expectedStartedAt) || !canSignal()) return false;
   try {
     process.kill(processId, signal);
     return true;
@@ -5995,7 +6069,8 @@ interface RunAgentInInteractivePaneOptions {
   runStateRoot: string;
 }
 
-const MULTIPLEXER_IDENTITY_ENV = new Set(["TMUX", "TMUX_PANE", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID"]);
+const HERDR_CORE_CHILD_IDENTITY_ENV = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SCOPE"] as const;
+const MULTIPLEXER_IDENTITY_ENV = new Set([...HERDR_CORE_CHILD_IDENTITY_ENV, "TMUX", "TMUX_PANE", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID"]);
 
 // Pi 0.80.10 docs/providers.md environment contract. Interactive children
 // receive these through the private 0600 artifact, not broker argv/environment.
@@ -6116,7 +6191,7 @@ export async function resolveSharedCmuxSourcePreflight(options: {
   throw new CmuxSourcePreflightError("cmux source topology preflight failed: exit=1 control=none parser=topology-mutated", 1, "none", "topology-mutated");
 }
 
-export function buildBrokerEnvironment(env: NodeJS.ProcessEnv, mode: "cmux-pane" | "tmux-pane" | "herdr-pane", resolvedBackendExecutable?: string): NodeJS.ProcessEnv {
+export function buildBrokerEnvironment(env: NodeJS.ProcessEnv, mode: InteractivePaneMode, resolvedBackendExecutable?: string): NodeJS.ProcessEnv {
   const minimal: NodeJS.ProcessEnv = {
     // Keep the resolver PATH for env-shebang runtime/backend shims. This is
     // still an explicit allowlisted value, not inherited shell state.
@@ -6132,7 +6207,7 @@ export function buildBrokerEnvironment(env: NodeJS.ProcessEnv, mode: "cmux-pane"
     ? ["CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", CMUX_BUNDLED_CLI_PATH_ENV]
     : mode === "herdr-pane"
       ? ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID"]
-      : ["TMUX", "TMUX_PANE"]) {
+      : mode === "tmux-pane" ? ["TMUX", "TMUX_PANE"] : []) {
     if (env[key] !== undefined) minimal[key] = env[key];
   }
   if (mode === "tmux-pane") {
@@ -6179,6 +6254,8 @@ export function buildInteractivePaneWrapperScript(options: {
   surfaceTitle?: string;
   /** Private fixed path used to stop before Pi starts until the parent binds the tree permit. */
   treePermitBootstrapPath?: string;
+  /** Only a verified Core gate may pass these dynamic values to a wrapper. */
+  herdrCore?: boolean;
   /** Direct Herdr tabs enter only through this quiet durable-gate verifier. */
   herdrDirectGate?: { runtime: string; entrypoint: string; runDir: string; nonce: string; runtimeInterpreter: string; backend: string };
 }): string {
@@ -6207,7 +6284,7 @@ export function buildInteractivePaneWrapperScript(options: {
     // variables again here before the private allowlist is sourced.
     "unset NODE_OPTIONS NODE_PATH BUN_OPTIONS DENO_DIR LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH BASH_ENV ENV",
     "for _pi_env_name in $(compgen -e); do",
-    `  case "$_pi_env_name" in TMUX|TMUX_PANE|CMUX_WORKSPACE_ID|CMUX_SURFACE_ID|HERDR_ENV|HERDR_SOCKET_PATH|HERDR_WORKSPACE_ID|HERDR_TAB_ID|HERDR_PANE_ID|${SUBAGENT_INHERITED_API_KEY_ENV}) ;; *) unset "$_pi_env_name" ;; esac`,
+    `  case "$_pi_env_name" in TMUX|TMUX_PANE|CMUX_WORKSPACE_ID|CMUX_SURFACE_ID|HERDR_ENV|HERDR_SOCKET_PATH|HERDR_WORKSPACE_ID|HERDR_TAB_ID|HERDR_PANE_ID|${options.herdrCore ? `${HERDR_CORE_CHILD_IDENTITY_ENV.join("|")}|` : ""}${SUBAGENT_INHERITED_API_KEY_ENV}) ;; *) unset "$_pi_env_name" ;; esac`,
     "done",
     "unset _pi_env_name",
     ...(options.secretEnvPath
@@ -6217,7 +6294,7 @@ export function buildInteractivePaneWrapperScript(options: {
         ]
       : []),
     ...Object.entries(options.exportedEnv)
-      .filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+      .filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !HERDR_CORE_CHILD_IDENTITY_ENV.some((name) => name === key))
       .map(([key, value]) => `export ${key}=${shellQuote(value)}`),
     `cd ${shellQuote(options.effectiveCwd)} || exit 1`,
     // The wrapper owns only the pre-Pi queued state. Emit it after the
@@ -6281,7 +6358,7 @@ async function publishParentResidualRisk(paths: RunArtifactPaths, runId: string)
 
 export function allocationMatchesInteractiveBackend(
   allocation: ReturnType<typeof parseAllocationRecordV2>,
-  mode: "cmux-pane" | "tmux-pane" | "herdr-pane",
+  mode: InteractivePaneMode,
 ): allocation is NonNullable<ReturnType<typeof parseAllocationRecordV2>> {
   return allocation !== null && allocation.terminalMode === mode;
 }
@@ -6293,7 +6370,7 @@ export function hasCommittedInteractiveLaunchAuthority(options: {
   decision: ReturnType<typeof parseDecisionV2>;
   launch: ReturnType<typeof parseCommittedLaunchRecordV2>;
   gate: ReturnType<typeof parseLaunchGateV2>;
-  mode: "cmux-pane" | "tmux-pane" | "herdr-pane";
+  mode: InteractivePaneMode;
 }): boolean {
   const { intent, allocation, decision, launch, gate, mode } = options;
   return intent !== null
@@ -6316,9 +6393,10 @@ export function hasCommittedInteractiveLaunchAuthority(options: {
 export async function publishInteractiveLaunchGate(options: {
   paths: Pick<RunArtifactPaths, "runDir" | "launchGatePath" | "launchPath">;
   runId: string;
-  terminalMode: "cmux-pane" | "tmux-pane" | "herdr-pane";
+  terminalMode: InteractivePaneMode;
   generation: number;
   protocolVersion?: 2 | 3;
+  signal?: AbortSignal;
   /** Required only for the exact negotiated Herdr V2 gate. */
   herdrProtocol?: HerdrProtocolVersion;
   /** Test seam for deterministic publication/fence ordering. */
@@ -6329,6 +6407,7 @@ export async function publishInteractiveLaunchGate(options: {
     if (!canStartInteractiveRun(options.generation)) {
       throw new Error("Interactive session shutdown fenced this committed run before gate publication.");
     }
+    if (options.signal?.aborted) throw new Error("Interactive launch was aborted before gate publication.");
     const protocolVersion = options.protocolVersion ?? 2;
     if (options.terminalMode === "herdr-pane" && options.herdrProtocol === undefined) {
       throw new Error("Herdr launch gate requires its negotiated protocol.");
@@ -6354,6 +6433,7 @@ export async function publishInteractiveLaunchGate(options: {
 }
 
 function allocationToHandle(allocation: NonNullable<ReturnType<typeof parseAllocationRecordV2>>): InteractivePaneHandle {
+  if (allocation.terminalMode === "herdr-core") return { mode: "herdr-core", native: allocation.target };
   if (allocation.terminalMode === "herdr-pane") {
     if (!hasHerdrSocketGeneration(allocation.target)) throw new Error("Herdr allocation lacks socket generation authority.");
     return { mode: "herdr-pane", native: {
@@ -6456,6 +6536,15 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
     result.exitCode = 1;
     result.stopReason = "error";
     result.errorMessage = availabilityError;
+    result.stderr = result.errorMessage;
+    return result;
+  }
+
+  const coreSource = backend.mode === "herdr-core" ? await resolveHerdrCoreSource() : null;
+  if (backend.mode === "herdr-core" && !coreSource) {
+    result.exitCode = 1;
+    result.stopReason = "error";
+    result.errorMessage = "Herdr Core source is unavailable or does not own the calling process.";
     result.stderr = result.errorMessage;
     return result;
   }
@@ -6827,6 +6916,8 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
         // fallback is allowed only before any transport authority exists.
         tmuxTransportGate = await publishTmuxControlTransportGate(runPaths.transportGatePath, candidateGate);
       }
+    } else if (backend.mode === "herdr-core") {
+      source = coreSource;
     } else {
       const configured = parseHerdrEnvironment(process.env);
       if (!configured) throw new Error("Herdr pane mode requires a complete Herdr environment.");
@@ -6865,14 +6956,14 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       const intent = {
         version: tmuxControlV3 ? 3 : 2, runId, parentRunId: process.env[SUBAGENT_RUN_ID_ENV]?.trim() || undefined,
         parentSessionId: options.parentSessionId ?? "unknown", parentPid: process.pid, parentStartedAt, terminalMode: backend.mode, source,
-        layout: request.layout, placement: request.placement, container: request.container,
+        ...(request ? { layout: request.layout, placement: request.placement, container: request.container } : {}),
         ...(backend.mode === "tmux-pane" && request.placement === "tmux-new-window" ? { windowLabel: buildTmuxWindowLabel(result.agent, runId) } : {}),
         ...(backend.mode === "herdr-pane" && request.placement === "herdr-new-tab" ? { tabLabel: buildHerdrTabLabel(result.agent, runId) } : {}),
         ...(backend.mode === "cmux-pane" ? { control: cmuxControlTransport } : tmuxControlV3 ? {
           transport: "tmux-control-v1", transportGatePath: runPaths.transportGatePath, transportGateDigest,
         } : {}),
         childSessionFile: runPaths.childSessionPath,
-        ...(backend.mode === "herdr-pane" && (request.placement === "herdr-new-tab" || request.placement === "herdr-split") ? { workingDirectory: effectiveCwd } : {}),
+        ...(backend.mode === "herdr-core" || backend.mode === "herdr-pane" ? { workingDirectory: effectiveCwd } : {}),
         createdAt: Date.now(),
         brokerNonce: crypto.randomBytes(32).toString("base64url"), runtimePath: brokerRuntime,
         runtimeInterpreterPath: runtimeInterpreter, backendPath: backendExecutable, brokerEntrypoint,
@@ -6937,6 +7028,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
         wrapperStatusPath: runPaths.wrapperStatusPath,
         cleanupDirs: inheritedApiKeyAgentDir ? [inheritedApiKeyAgentDir] : undefined,
         surfaceTitle: childEnv[SUBAGENT_MANAGED_TITLE_ENV],
+        herdrCore: backend.mode === "herdr-core",
         treePermitBootstrapPath: options.treePermitLease ? path.join(runPaths.runDir, "tree-permit-bootstrap.json") : undefined,
         ...(backend.mode === "herdr-pane" && request.placement === "herdr-new-tab" ? { herdrDirectGate: {
           runtime: brokerRuntime, entrypoint: brokerEntrypoint, runDir: runPaths.runDir, nonce: intent.brokerNonce,
@@ -7004,7 +7096,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       return committedAllocation!.terminalMode === "cmux-pane"
         ? cmuxRecordToCommittedLayoutAllocation(committedAllocation as AllocationRecordV2)
         : {
-          committed: true as const, layout: request.layout, placement: request.placement,
+          committed: true as const, layout: request?.layout, placement: request?.placement,
           container: (committedAllocation as any).container, target: (committedAllocation as any).target,
         };
     };
@@ -7020,6 +7112,8 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
     } else if (backend.mode === "tmux-pane") {
       const request = selectTmuxInteractivePlacement({ layout: options.interactivePaneLayout, source, sourceTopology: tmuxSourceTopology });
       await createAndCommit(request);
+    } else if (backend.mode === "herdr-core") {
+      await createAndCommit(null);
     } else {
       await createAndCommit(options.interactivePaneLayout === "auto"
         ? { layout: "auto", placement: "herdr-new-tab", container: { kind: "herdr-workspace", workspaceId: source.workspaceId } }
@@ -7048,7 +7142,8 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       // The resolver follows each accepted pooled lease rebind/reconnect and
       // returns unavailable while the lease is still proving a new epoch.
       ...(tmuxControlEnabled ? { uxBackend: () => tmuxParentLease?.acceptedTransport() ? backend : null } : {}),
-      handle, paths: runPaths, agent: result.agent, depth: options.parentDepth + 1, focusSupported: backend.mode === "herdr-pane" || backend.mode === "cmux-pane" && cmuxFocusSupported, release: committedRelease, treePermitLease: options.treePermitLease,
+      handle, paths: runPaths, agent: result.agent, depth: options.parentDepth + 1, focusSupported: backend.mode === "herdr-pane" || backend.mode === "cmux-pane" && cmuxFocusSupported,
+      ...(committedHandle.mode === "herdr-core" ? {} : { release: committedRelease }), treePermitLease: options.treePermitLease,
       sessionIdentity, sessionResultStartOffset, applyCompletionWinner, stopLeaseWriterAndDrain,
       publishParentCompletion: async (status, errorCode) => await publishTerminalParentCompletion(runPaths, runId, status, errorCode),
       // Preserve the post-commit observation even if a reset races adoption.
@@ -7094,14 +7189,19 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
     let launch: ReturnType<typeof parseCommittedLaunchRecordV2> | CommittedLaunchRecordV3 = tmuxControlEnabled
       ? parseCommittedLaunchRecordV3(rawLaunch, runId, paths.runDir)
       : parseCommittedLaunchRecordV2(rawLaunch, runId, paths.runDir);
+    const canContinueStartup = () => !options.signal?.aborted && canStartInteractiveRun(options.interactiveShutdownGeneration);
+    const assertStartupAuthority = () => {
+      if (!canContinueStartup()) throw new Error("Interactive startup was cancelled or fenced by session shutdown.");
+    };
     const launchDeadline = Date.now() + BROKER_READY_TIMEOUT_MS;
-    while (!launch && Date.now() < launchDeadline) {
+    while (!launch && canContinueStartup() && Date.now() < launchDeadline) {
       await delay(POLL_INTERVAL_MS);
       rawLaunch = await readBrokerJson(paths.launchPath);
       launch = tmuxControlEnabled
         ? parseCommittedLaunchRecordV3(rawLaunch, runId, paths.runDir)
         : parseCommittedLaunchRecordV2(rawLaunch, runId, paths.runDir);
     }
+    assertStartupAuthority();
     const validLaunchAuthority = tmuxControlEnabled
       ? authorityIntent?.version === 3 && authorityAllocation?.version === 3 && authorityDecision?.version === 3
         && authorityDecision.kind === "commit" && launch?.version === 3
@@ -7124,6 +7224,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       terminalMode: backend.mode,
       generation: options.interactiveShutdownGeneration,
       protocolVersion: tmuxControlEnabled ? 3 : 2,
+      signal: options.signal,
       herdrProtocol: backend.mode === "herdr-pane" && authorityAllocation?.version === 2 && authorityAllocation.terminalMode === "herdr-pane"
         ? authorityAllocation.target.protocol : undefined,
     });
@@ -7170,17 +7271,16 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
     if (backend.mode === "tmux-pane" && !options.treePermitLease) {
       const startupDeadline = Date.now() + 10_000;
       let startedState = parseRunState(await readBoundedPrivateJson(paths.statePath), runId);
-      while ((!startedState || startedState.sequence < 1 || startedState.childPid === undefined) && Date.now() < startupDeadline) {
+      while ((!startedState || startedState.sequence < 1 || startedState.childPid === undefined) && canContinueStartup() && Date.now() < startupDeadline) {
         await delay(25);
         startedState = parseRunState(await readBoundedPrivateJson(paths.statePath), runId);
       }
+      assertStartupAuthority();
       if (!startedState || startedState.sequence < 1 || startedState.childPid === undefined) throw new Error("tmux child did not consume its launch gate before the startup deadline.");
       releaseTmuxLaunch();
     }
     if (backend.mode === "cmux-pane") {
-      if (!canStartInteractiveRun(options.interactiveShutdownGeneration)) {
-        throw new Error("Interactive session shutdown fenced this committed run before pane respawn.");
-      }
+      assertStartupAuthority();
       const cmuxHandle = handle.native as import("./cmux.js").CmuxSurfaceHandle;
       const respawn = await backendRun(buildCmuxRespawnPaneArgs(
         cmuxHandle.workspaceId,
@@ -7195,22 +7295,30 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       const permitBootstrapPath = path.join(paths.runDir, "tree-permit-bootstrap.json");
       const startupDeadline = Date.now() + 10_000;
       let permitPid: number | null = null;
-      while (permitPid === null && Date.now() < startupDeadline) {
+      while (permitPid === null && canContinueStartup() && Date.now() < startupDeadline) {
         const value = await readBoundedPrivateJson(permitBootstrapPath);
         if (value && typeof value === "object" && !Array.isArray(value)
           && Object.keys(value).length === 1 && Number.isSafeInteger((value as { pid?: unknown }).pid)
           && ((value as { pid: number }).pid > 0)) permitPid = (value as { pid: number }).pid;
         if (permitPid === null) await delay(25);
       }
-      const permitStartedAt = permitPid === null ? null : await getProcessStartedAtWithRetry(permitPid);
-      if (permitPid === null || permitStartedAt === null || !await waitForStoppedProcess(permitPid, permitStartedAt)) {
+      assertStartupAuthority();
+      const permitStartedAt = permitPid === null ? null : await getProcessStartedAtWithRetry(permitPid, undefined, canContinueStartup);
+      if (permitPid === null || permitStartedAt === null
+        || handle.mode === "herdr-core" && (permitPid !== handle.native.rootPid || permitStartedAt !== handle.native.rootStartedAt)
+        || !await waitForStoppedProcess(permitPid, permitStartedAt, undefined, canContinueStartup)) {
+        assertStartupAuthority();
         throw new Error("Interactive tree permit bootstrap did not stop with an exact process identity.");
       }
+      assertStartupAuthority();
       interactivePermitWrapperIdentity = { pid: permitPid, startedAt: permitStartedAt };
       if (!await options.treePermitLease.bindChildIdentity(interactivePermitWrapperIdentity)) {
         throw new Error("Tree permit child process binding failed.");
       }
-      if (!signalStoppedProcess(permitPid, permitStartedAt, "SIGCONT")) {
+      // Binding may have awaited storage while abort or shutdown took effect.
+      // Check again at the synchronous signal boundary, after the PID probes.
+      if (!signalStoppedProcess(permitPid, permitStartedAt, "SIGCONT", canContinueStartup)) {
+        assertStartupAuthority();
         throw new Error("Interactive child identity changed before tree permit continuation.");
       }
       await fs.promises.unlink(permitBootstrapPath).catch(() => undefined);
@@ -7219,10 +7327,12 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
     if ((options.forkSourceOwnership && options.forkChildId) || options.treePermitLease) {
       const startupDeadline = Date.now() + 10_000;
       let startedState = parseRunState(await readBoundedPrivateJson(paths.statePath), runId);
-      while ((!startedState || startedState.childPid === undefined || startedState.childStartedAt === undefined) && Date.now() < startupDeadline) {
+      while ((!startedState || startedState.childPid === undefined || startedState.childStartedAt === undefined)
+        && canContinueStartup() && Date.now() < startupDeadline) {
         await delay(25);
         startedState = parseRunState(await readBoundedPrivateJson(paths.statePath), runId);
       }
+      assertStartupAuthority();
       if (!startedState || startedState.childPid === undefined || startedState.childStartedAt === undefined) {
         throw new Error("Child process identity was not durably published before the startup deadline.");
       }
@@ -7581,7 +7691,8 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
         if (!result.stderr.trim()) result.stderr = result.errorMessage;
         return normalizeCompletedResult(result, true);
       }
-      if (fenceState === "fenced" && !completion) {
+      const fencedCoreAbort = handle.mode === "herdr-core" && options.signal?.aborted;
+      if (fenceState === "fenced" && !completion && !fencedCoreAbort) {
         await waitForFreshTopologyOrLifecycleHint();
         continue;
       }
@@ -7596,7 +7707,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
           preserveDiagnostics = true; retainRecoveryMetadata = true; skipFinalRelease = true;
           return normalizeCompletedResult(result, false);
         }
-        recordPhase0LiveTelemetry(backend.mode === "tmux-pane" ? "tmux" : backend.mode === "herdr-pane" ? "herdr" : "cmux", "lifecycleCompletionLatencyMs", Math.max(0, Date.now() - completion.completedAt), "durable-completion");
+        if (backend.mode !== "herdr-core") recordPhase0LiveTelemetry(backend.mode === "tmux-pane" ? "tmux" : backend.mode === "herdr-pane" ? "herdr" : "cmux", "lifecycleCompletionLatencyMs", Math.max(0, Date.now() - completion.completedAt), "durable-completion");
         if (!await stopLeaseWriterAndDrain()) return failClosedTerminalPublication();
         const verified = await applyCompletionWinner(completion);
         completedNormally = verified && completion.status === "completed";
@@ -7662,11 +7773,16 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
         continue;
       }
 
-      const drainOutcome = await drainLiveSession();
-      if (drainOutcome === "invalid") return failClosedInvalidCompletion();
-      if (drainOutcome === "completion") continue;
+      // An acknowledged child fence may be followed by a hung child. A Core
+      // cancel still reaches the bounded terminal publication path, but must
+      // never resume live result drains or treat wrapper exit as its winner.
+      if (fenceState !== "fenced") {
+        const drainOutcome = await drainLiveSession();
+        if (drainOutcome === "invalid") return failClosedInvalidCompletion();
+        if (drainOutcome === "completion") continue;
+      }
 
-      if (await fileExists(paths.wrapperStatusPath)) {
+      if (fenceState !== "fenced" && await fileExists(paths.wrapperStatusPath)) {
         wrapperExitedAt ??= Date.now();
         if (Date.now() - wrapperExitedAt >= 500) {
           const recovery = await recheckBeforeObserverPublication();
@@ -7703,8 +7819,8 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
 
       if (options.signal?.aborted) {
         abortStartedAt ??= Date.now();
-        const cooperativeHerdrAbort = handle.mode === "herdr-pane" && handle.placement?.placement === "herdr-new-tab";
-        const abortAcknowledged = cooperativeHerdrAbort && lifecycleEventServer?.isAbortAcknowledged(runId) === true;
+        const cooperativeAbort = handle.mode === "herdr-core" || (handle.mode === "herdr-pane" && handle.placement?.placement === "herdr-new-tab");
+        const abortAcknowledged = cooperativeAbort && lifecycleEventServer?.isAbortAcknowledged(runId) === true;
         if (!interruptPromise && !abortAcknowledged) {
           // A parent abort must not send a mutation through a dead control
           // client. If recovery cannot prove the exact target, publish the
@@ -7714,10 +7830,10 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
             // forever, while ABORT_WAIT continues from the first abort wake.
             const pending = interruptIfParentStillOwns();
             interruptPromise = pending;
-            // Direct Herdr control may be requested before the bridge connects.
+            // Cooperative control may be requested before the bridge connects.
             // A false return (or an unacknowledged queued request) is retryable;
             // only the authenticated ACK freezes cooperative abort delivery.
-            if (cooperativeHerdrAbort) void pending.finally(() => {
+            if (cooperativeAbort) void pending.finally(() => {
               if (interruptPromise === pending && lifecycleEventServer?.isAbortAcknowledged(runId) !== true) interruptPromise = null;
             });
           }
@@ -7772,6 +7888,10 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
         }
       }
 
+      if (options.signal?.aborted && handle.mode === "herdr-core") {
+        await runLifecycleServerWait(lifecycleEventServer, runId, INTERACTIVE_PANE_POLL_INTERVAL_MS);
+        continue;
+      }
       if (options.signal?.aborted && handle.mode === "herdr-pane" && handle.placement?.placement === "herdr-new-tab") {
         // Retry unavailable cooperative delivery promptly, but never replay it
         // after the server has durably observed the child's acknowledgement.
@@ -7852,7 +7972,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       // not a transport failure when an allocation/close advanced the topology
       // epoch while the request was in flight.
       const inspectionTopologyMutationGeneration = topologyMutationGeneration;
-      const pane = handle.mode === "herdr-pane" || (handle.mode === "tmux-pane" && !tmuxControlEnabled)
+      const pane = handle.mode === "herdr-core" || handle.mode === "herdr-pane" || (handle.mode === "tmux-pane" && !tmuxControlEnabled)
         // V2 must use its independently generation-bound exact-handle probe;
         // only V3 observations are authorized through an accepted pool epoch.
         ? await backend.inspect(handle).catch(() => undefined)
@@ -7899,7 +8019,8 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
           nextDegradedHerdrInspectDue = performance.now() + herdrDegradedWatchdogMs;
           herdrDegradedWatchdogMs = Math.min(HERDR_DEGRADED_WATCHDOG_MAX_MS, herdrDegradedWatchdogMs * 2);
         }
-        const handleId = handle.mode === "cmux-pane" ? handle.native.surfaceId : handle.native.paneId;
+        const handleId = handle.mode === "herdr-core" ? handle.native.terminalId
+          : handle.mode === "cmux-pane" ? handle.native.surfaceId : handle.native.paneId;
         if (queryFailures >= 20 && !degradedCmux) {
           const recovery = await recheckBeforeObserverPublication(inspectionTopologyMutationGeneration);
           if (recovery === "completion") continue;
@@ -7986,7 +8107,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
             tmuxReconnectBackoffMs = Math.min(5_000, tmuxReconnectBackoffMs * 2);
             continue;
           }
-          if (!terminalPane.exists) targetConfirmedAbsent = true;
+          if (!terminalPane.exists && handle.mode !== "herdr-core") targetConfirmedAbsent = true;
           const publicationOutcome = await awaitTerminalPublicationBounded(publishTerminalParentCompletion(paths, runId, "failed", "pane-missing"));
           if (publicationOutcome.timedOut) return failClosedTerminalPublication();
           const publication = publicationOutcome.value;
@@ -8010,6 +8131,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       }
       await (handle.mode === "cmux-pane" ? waitForCmuxTopologyHint(INTERACTIVE_PANE_POLL_INTERVAL_MS)
         : handle.mode === "herdr-pane" ? waitForHerdrWake(HERDR_DEGRADED_WATCHDOG_MIN_MS)
+        : handle.mode === "herdr-core" ? runLifecycleServerWait(lifecycleEventServer, runId, HERDR_CORE_INSPECT_INTERVAL_MS)
         : delay(INTERACTIVE_PANE_POLL_INTERVAL_MS));
     }
   } catch (error) {

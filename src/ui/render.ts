@@ -23,6 +23,7 @@ import {
 	DEFAULT_TERMINAL_MODE,
 	SUBAGENT_TOOL_LABEL,
 	getDefaultTerminalModeFromEnv,
+	isTerminalMode,
 	aggregateUsage,
 	getDisplayItems,
 	isResultError,
@@ -77,7 +78,7 @@ function normalizeTerminalMode(raw: unknown, inferFromEnv = true): TerminalMode 
 	}
 	if (typeof raw !== "string") return "invalid";
 	const normalized = raw.trim().toLowerCase();
-	if (normalized === "inline" || normalized === "cmux-pane" || normalized === "tmux-pane" || normalized === "herdr-pane") return normalized;
+	if (isTerminalMode(normalized)) return normalized;
 	return "invalid";
 }
 
@@ -386,7 +387,7 @@ function isSubagentDetails(value: unknown): value is SubagentDetails {
 		|| (value.mode !== "single" && value.mode !== "parallel" && value.mode !== "chain")
 		|| typeof value.toolLabel !== "string"
 		|| (value.delegationMode !== "spawn" && value.delegationMode !== "fork")
-		|| (value.terminalMode !== "inline" && value.terminalMode !== "cmux-pane" && value.terminalMode !== "tmux-pane" && value.terminalMode !== "herdr-pane")
+		|| !isTerminalMode(value.terminalMode)
 		|| (value.projectAgentsDir !== null && typeof value.projectAgentsDir !== "string")
 		|| !Array.isArray(value.results) || !value.results.every(isSingleResult)) return false;
 	return ["chainStageCount", "chainCompletedCount", "chainSkippedCount", "chainFailedCount", "chainCompletedWithErrorsCount"]

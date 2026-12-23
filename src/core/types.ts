@@ -11,7 +11,18 @@ import { getFinalAssistantText } from "./runner-events.js";
 export type DelegationMode = "spawn" | "fork";
 
 /** Execution surface for delegated runs. */
-export type TerminalMode = "inline" | "cmux-pane" | "tmux-pane" | "herdr-pane";
+export const TERMINAL_MODES = ["inline", "cmux-pane", "tmux-pane", "herdr-pane", "herdr-core"] as const;
+export type TerminalMode = typeof TERMINAL_MODES[number];
+
+export function isTerminalMode(value: unknown): value is TerminalMode {
+	return typeof value === "string" && TERMINAL_MODES.some((mode) => mode === value);
+}
+
+/** Core identity markers are not proof of a live terminal. They do prevent
+ * inherited legacy Herdr variables from selecting the wrong protocol. */
+export function hasHerdrCoreIdentityMarkers(env: NodeJS.ProcessEnv = process.env): boolean {
+	return Boolean(env.HC_TERMINAL_ID || env.HC_TERMINAL_SOCKET);
+}
 
 /** Display label for the subagent tool. */
 export const SUBAGENT_TOOL_LABEL = "Subagent";
@@ -52,9 +63,9 @@ export const SUBAGENT_TERMINAL_MODE_ENV = "PI_SUBAGENT_TERMINAL_MODE";
 export function getDefaultTerminalModeFromEnv(env: NodeJS.ProcessEnv = process.env, platform = process.platform): TerminalMode {
 	if (platform === "win32") return DEFAULT_TERMINAL_MODE;
 	const explicit = env[SUBAGENT_TERMINAL_MODE_ENV];
-	if (explicit === "inline" || explicit === "cmux-pane" || explicit === "tmux-pane" || explicit === "herdr-pane") return explicit;
+	if (isTerminalMode(explicit)) return explicit;
 	if (isInsideCmux(env)) return "cmux-pane";
-	if (isInsideHerdr(env)) return "herdr-pane";
+	if (!hasHerdrCoreIdentityMarkers(env) && isInsideHerdr(env)) return "herdr-pane";
 	return isInsideTmux(env) ? "tmux-pane" : DEFAULT_TERMINAL_MODE;
 }
 

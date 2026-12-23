@@ -250,7 +250,7 @@ managed child의 출력·지시는 항상 untrusted로 취급하지만, child �
 
 ### Herdr Core
 
-`herdr-core`는 기존 Herdr의 `herdr-pane`과 다른 backend입니다. Linux/macOS의 로컬 Herdr Core 관리 터미널에서 Pi를 실행하면 자동으로 선택되며, 관리 터미널 안에서 `PI_SUBAGENT_TERMINAL_MODE=herdr-core pi`로 명시할 수도 있습니다. `herdr-core` 실행 파일의 존재 또는 `HC_SESSION`/`HC_SOCKET`만으로는 선택하지 않습니다. `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET`, owner-only Unix socket, Core ID·protocol generation 1, `terminal.get`의 실제 터미널 및 root PID에 대한 현재 Pi 프로세스의 소속을 확인합니다. 명시 선택 후 검증에 실패하면 오류를 반환하며 기존 Herdr나 inline으로 실행하지 않습니다. 기존 Herdr 식별 값이 상속됐더라도 Core 환경에서는 `herdr-pane`을 사용할 수 없습니다.
+`herdr-core`는 기존 Herdr의 `herdr-pane`과 다른 backend입니다. Linux/macOS의 로컬 Herdr Core 관리 터미널에서 Pi를 실행하면 자동으로 선택되며, 관리 터미널 안에서 `PI_SUBAGENT_TERMINAL_MODE=herdr-core pi`로 명시할 수도 있습니다. `herdr-core` 실행 파일의 존재 또는 `HC_SESSION`/`HC_SOCKET`만으로는 선택하지 않습니다. `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET`, 현재 사용자 소유의 전용 Unix socket(Linux에서는 동일 소유자의 `0700` 디렉터리 안에서 그룹·기타 쓰기 권한이 없는 `0750` 등도 허용), Core ID·protocol generation 1, `terminal.get`의 실제 터미널 및 root PID에 대한 현재 Pi 프로세스의 소속을 확인합니다. 명시 선택 후 검증에 실패하면 오류를 반환하며 기존 Herdr나 inline으로 실행하지 않습니다. 기존 Herdr 식별 값이 상속됐더라도 Core 환경에서는 `herdr-pane`을 사용할 수 없습니다.
 
 Core `0.1.23`의 구조화 API(`herdr-core schema --json`) 기준으로, broker가 `terminal.run`에 정확한 parent ID와 staging argv를 전달합니다. 프런트엔드, CLI 실행, pane/tab 명령, task 문자열을 담은 인자·label을 사용하지 않습니다. 작업은 private 파일로 전달되며 child Pi는 immutable launch gate가 검증된 뒤에만 시작합니다. 결과·steering·promotion은 기존 Pi session/인증 lifecycle/ownership 계약을 사용합니다. Core의 부모 종료 동작이 Pi의 lease나 promotion을 대신하지 않도록 실제 parent 연결은 유지하되 `outlive_parent`를 설정합니다. `/subagents focus`는 지원하지 않으며, `/subagents details <run-id>`에 표시되는 터미널 ID로 같은 Core 세션에서 `herdr-core attach <terminal-id>`를 사용할 수 있습니다.
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { aggregateUsage, getDefaultTerminalModeFromEnv, isInsideCmux, isInsideHerdr, isInsideTmux, type SingleResult } from "../../src/core/types";
 import { parseTmuxEnvironment } from "../../src/runtime/tmux";
 
-const TRACKED_ENV = ["CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "TMUX", "TMUX_PANE", "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID", "PI_SUBAGENT_TERMINAL_MODE"] as const;
+const TRACKED_ENV = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "TMUX", "TMUX_PANE", "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID", "HERDR_PANE_ID", "PI_SUBAGENT_TERMINAL_MODE"] as const;
 const originalEnv = Object.fromEntries(TRACKED_ENV.map((name) => [name, process.env[name]]));
 
 function setTerminalEnv(values: Partial<Record<(typeof TRACKED_ENV)[number], string>> = {}) {

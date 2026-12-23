@@ -166,7 +166,7 @@ test("native steering uses exact live leaves, skips single leaf selection, and r
     const status = await invoke({ action: "status", id: parallel });
     const ids = status.structuredContent.jobs[0].liveLeaves.map((leaf: any) => leaf.childId);
     select = async (title, labels) => title === "Subagent action" ? "Steer running child"
-      : title.startsWith("Currently running leaves") ? labels.find(label => label.endsWith(ids[1]))
+      : title.startsWith("Currently running leaves") ? labels.find(label => label.startsWith(`2. task 2 · ${ids[1]} · `))
       : labels.find(label => label.includes("parallel"));
     const chooseParallel = select;
     select = async (title, labels) => title.startsWith("Currently running leaves") ? undefined : chooseParallel(title, labels);

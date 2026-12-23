@@ -59,7 +59,7 @@ import { durationText } from "./src/core/ui-presentation.js";
 import { oneLine } from "./src/ui/native-ui.js";
 import { renderCall, renderResult } from "./src/ui/render.js";
 import { InlinePresentationRegistry } from "./src/ui/inline-presentation.js";
-import { showScreenPreview } from "./src/ui/screen-preview.js";
+import { selectSubagent, showScreenPreview } from "./src/ui/screen-preview.js";
 import { ExecutionTree } from "./src/ui/execution-tree.js";
 import { InlinePresentationWidget } from "./src/ui/inline-presentation-widget.js";
 import { createBackgroundResultRenderer } from "./src/ui/background-result.js";
@@ -960,7 +960,7 @@ export default function (pi: ExtensionAPI) {
           ].sort((left, right) => left.rank - right.rank || left.startedAt - right.startedAt || left.id.localeCompare(right.id)).slice(0, SUBAGENT_UX_SELECTOR_LIMIT);
           const pickerSession = backgroundSessionFence.capture();
           const omitted = jobs.length + independent.length - entries.length;
-          const selected = await ctx.ui.select(`Subagents · /subagents tree${omitted > 0 ? ` (${omitted} omitted)` : ""}`, entries.map((entry) => entry.label));
+          const selected = await selectSubagent(ctx.ui, `Subagents · /subagents tree${omitted > 0 ? ` (${omitted} omitted)` : ""}`, entries.map((entry) => entry.label));
           const entry = entries.find((candidate) => candidate.label === selected);
           if (!backgroundSessionFence.isCurrent(pickerSession)) return;
           if (!entry) return;
@@ -972,7 +972,7 @@ export default function (pi: ExtensionAPI) {
           const invocation = uxRegistry.get(entry.id);
           const surfaces = interactive.filter(run => run.invocationId === entry.id);
           if (invocation && (job || surfaces.length || tree.summary(entry.id))) {
-            const action = await ctx.ui.select("Subagent action", ["Details", "Full tree",
+            const action = await selectSubagent(ctx.ui, "Subagent action", ["Details", "Full tree",
               ...(surfaces.length ? ["Open screen"] : []),
               ...(job?.status === "running" ? ["Steer running child"] : []),
               ...(invocation.status === "running" ? ["Cancel group"] : []),
@@ -1001,7 +1001,7 @@ export default function (pi: ExtensionAPI) {
                 const choices = screens.filter(screen => surfaces.some(run => run.coreTerminalId === screen.path[0]));
                 if (choices.length && selectedRows && authority) {
                   const labels = choices.map((screen, i) => `${i + 1}. ${screen.label}`);
-                  const choice = labels.length === 1 ? labels[0] : await ctx.ui.select("Subagent screen · read only", labels);
+                  const choice = labels.length === 1 ? labels[0] : await selectSubagent(ctx.ui, "Subagent screen · read only", labels);
                   if (!choice || !current()) return;
                   const screen = choices[labels.indexOf(choice)];
                   if (!screen) return;
@@ -1019,7 +1019,7 @@ export default function (pi: ExtensionAPI) {
                 }
               }
               const labels = surfaces.map((run, i) => `${i + 1}. ${run.agent} · ${run.coreTerminalId ?? run.backend}`);
-              const choice = labels.length === 1 ? labels[0] : await ctx.ui.select("Direct child screen", labels);
+              const choice = labels.length === 1 ? labels[0] : await selectSubagent(ctx.ui, "Direct child screen", labels);
               if (!choice || !backgroundSessionFence.isCurrent(pickerSession)) return;
               const run = surfaces[labels.indexOf(choice)];
               if (!run || await focusInteractiveRun(run.runId) || !backgroundSessionFence.isCurrent(pickerSession)) return;
@@ -1034,8 +1034,12 @@ export default function (pi: ExtensionAPI) {
               const leaves = (snapshot.liveLeaves ?? []).filter(leaf => leaf.steerable);
               let leaf = job.mode === "single" ? leaves[0] : undefined;
               if (job.mode !== "single" && leaves.length) {
-                const choices = leaves.map((child, index) => ({ child, label: `${index + 1}. ${oneLine(child.stageLabel ? `${child.stageLabel} (${child.agent})` : child.agent, 96)}${child.taskIndex === undefined ? "" : ` · task ${child.taskIndex + 1}`} · ${child.childId}` }));
-                const selectedLeaf = await ctx.ui.select(`Currently running leaves${snapshot.omittedLeaves ? ` (${snapshot.omittedLeaves} omitted; use status)` : ""}`, choices.map(choice => choice.label));
+                const choices = leaves.map((child, index) => {
+                  const task = child.taskIndex === undefined ? "" : `task ${child.taskIndex + 1} · `;
+                  const role = oneLine(child.stageLabel ? `${child.stageLabel} (${child.agent})` : child.agent, 96);
+                  return { child, label: `${index + 1}. ${task}${child.childId} · ${role}` };
+                });
+                const selectedLeaf = await selectSubagent(ctx.ui, `Currently running leaves${snapshot.omittedLeaves ? ` (${snapshot.omittedLeaves} omitted; use status)` : ""}`, choices.map(choice => choice.label));
                 leaf = choices.find(choice => choice.label === selectedLeaf)?.child;
                 if (!leaf) return;
               }

@@ -24,12 +24,16 @@ export interface PiSubagentPresenceProducerOptions {
   readonly getInteractiveActiveCount: () => number;
   /** Process-local identity correlation only. These IDs are never emitted. */
   readonly getInteractiveActiveInvocationIds?: () => readonly (string | undefined)[];
+  /** Direct, admitted blocked reports only. Never derive attention from text. */
+  readonly hasBlockedReport?: (invocationId: string) => boolean;
 }
 
 /** Root-only V2 observer projection. Execution, cancellation, and accounting stay outside it. */
 export class PiSubagentPresenceProducer {
   private readonly emit: PiSubagentPresenceProducerOptions["emit"];
   private readonly getSchedulerCounts: PiSubagentPresenceProducerOptions["getSchedulerCounts"];
+  private readonly hasBlockedReport: PiSubagentPresenceProducerOptions["hasBlockedReport"];
+  private reportedBlocked = false;
   private readonly getInteractiveActiveCount: PiSubagentPresenceProducerOptions["getInteractiveActiveCount"];
   private readonly getInteractiveActiveInvocationIds: PiSubagentPresenceProducerOptions["getInteractiveActiveInvocationIds"];
   /** Immutable UX-registry generation; it is only a local equality fence. */
@@ -53,6 +57,7 @@ export class PiSubagentPresenceProducer {
   constructor(options: PiSubagentPresenceProducerOptions) {
     this.emit = options.emit;
     this.getSchedulerCounts = options.getSchedulerCounts;
+    this.hasBlockedReport = options.hasBlockedReport;
     this.getInteractiveActiveCount = options.getInteractiveActiveCount;
     this.getInteractiveActiveInvocationIds = options.getInteractiveActiveInvocationIds;
   }
@@ -76,6 +81,7 @@ export class PiSubagentPresenceProducer {
     this.opened = false;
     this.settlementDeferred = false;
     this.previousRecentTerminalIds.clear();
+    this.reportedBlocked = false;
     this.terminalCounts = { completed: 0, failed: 0, cancelled: 0 };
     this.lastTerminal = null;
     this.lastAggregate = null;
@@ -143,6 +149,8 @@ export class PiSubagentPresenceProducer {
     const projected = this.aggregate(snapshot);
 
     const stateSequence = this.sequence + 1;
+    const blocked = !!this.hasBlockedReport && snapshot.active.some(job =>
+      job.status === "running" && safeCall(() => this.hasBlockedReport!(job.id)));
     const state = projected.running + projected.cancelling > 0
       ? "running"
       : projected.queued > 0
@@ -154,16 +162,19 @@ export class PiSubagentPresenceProducer {
             : this.lastTerminal === "cancelled"
               ? "cancelled"
               : "idle";
-    const event: PresenceStateInputV2 = {
-      version: 2,
+    const base = {
+      version: 2 as const,
       generation: this.wireGeneration,
       sequence: stateSequence,
       source: PI_SUBAGENT_PRESENCE_SOURCE,
-      state,
       subagents: projected,
-      ...(progressFor(snapshot.active)),
-      ...(failureEdge ? { attention: { reason: "failure" as const, occurrence: "new" as const } } : {}),
+      ...progressFor(snapshot.active),
     };
+    const event: PresenceStateInputV2 = failureEdge
+      ? { ...base, state, attention: { reason: "failure", occurrence: "new" } }
+      : blocked
+        ? { ...base, state: "waiting", attention: { reason: "blocked", occurrence: this.reportedBlocked ? "retained" : "new" } }
+        : { ...base, state };
     const stateBody = semanticStateBody(event);
     if (stateBody === this.lastStateBody) {
       if (this.settlementDeferred && this.isLastAggregateQuiescent()) this.withdrawCurrent();
@@ -174,6 +185,7 @@ export class PiSubagentPresenceProducer {
     this.sequence = stateSequence;
     this.lastAggregate = { running: projected.running, cancelling: projected.cancelling, queued: projected.queued };
     this.lastStateBody = stateBody;
+    this.reportedBlocked = blocked && (!failureEdge || this.reportedBlocked);
     emitted = true;
     if (this.settlementDeferred && this.isLastAggregateQuiescent()) this.withdrawCurrent();
     return emitted;
@@ -369,7 +381,9 @@ function outcomeFor(status: TerminalStatus): TerminalOutcome { return status ===
 /** Exact wire-visible state equality, deliberately excluding only its ordinal. */
 function semanticStateBody(event: PresenceStateInputV2): string {
   const { sequence: _sequence, ...body } = event;
-  return JSON.stringify(body);
+  // A repeated blocked observation alone must not emit a second state just
+  // because the next changed aggregate would carry retained attention.
+  return JSON.stringify(body.attention?.reason === "blocked" ? { ...body, attention: "blocked" } : body);
 }
 function validUxGeneration(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
 function validOrdinal(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_PRESENCE_COUNT; }

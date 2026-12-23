@@ -1140,7 +1140,7 @@ async function allocateCore(i) {
   const role = i.tabLabel?.slice(`pi-subagent:${i.runId}:`.length);
   const native = await allocateHerdrCoreTerminal(i.source, i.parentPid, argv, i.workingDirectory, {
     ...HERDR_DIRECT_STARTUP_ENV, PATH: commandEnv.PATH, HOME: commandEnv.HOME, TMPDIR: commandEnv.TMPDIR,
-  }, role);
+  }, role, Boolean(i.parentRunId));
   return { mode: "herdr-core", ...native };
 }
 

@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { closeHerdrCoreTerminal, inspectHerdrCoreTerminal, resolveHerdrCoreSource } from "../../src/runtime/herdr-core.mjs";
+import { closeHerdrCoreTerminal, readCoreScreen, inspectHerdrCoreTerminal, resolveHerdrCoreSource } from "../../src/runtime/herdr-core.mjs";
 import {
 	beginInteractiveShutdownForSession, buildBrokerEnvironment, buildInteractivePaneWrapperScript, buildPrivateChildEnvironmentScript,
 	getInteractiveShutdownGenerationForTest, listActiveInteractiveRunIds, publishInteractiveLaunchGate,
@@ -26,7 +26,7 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const runtime = fs.realpathSync(process.execPath);
 const broker = path.resolve("src/runtime/pane-launch-broker.mjs");
 
-async function fakeCore(labels: Record<string, string> = {}) {
+async function fakeCore(labels: Record<string, string> = {}, siblings = 0) {
 	const root = fs.realpathSync(await fs.promises.mkdtemp(path.join(os.tmpdir(), "psc-")));
 	const socketPath = path.join(root, "hc.sock");
 	const env = { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath };
@@ -53,11 +53,17 @@ async function fakeCore(labels: Record<string, string> = {}) {
 			requests.push({ method, params });
 			const reply = (result: unknown) => socket.write(JSON.stringify({ jsonrpc, id, result }) + "\n");
 			if (method === "hello") return reply({ generation: 1, framed: false, core: { id: coreId }, methods: ["terminal.get", "terminal.run", "terminal.list"] });
+			if (method === "terminal.read") {
+				assert.deepEqual(params, { terminal: "t3", lines: 0 });
+				return reply({ text: "nested screen", how: "screen", complete: true });
+			}
 			if (method === "terminal.list") {
+				if (!params.labels && target) return reply({ terminals: [target, { ...target, address: "t3", parent: "t2", pid: process.pid }] });
 				if (resultMode === "hold-list") return;
 				if (resultMode === "lose-run") return socket.end();
 				assert.deepEqual(params, { labels: { "herdr.space": "workspace" } });
-				return reply({ terminals: [{ labels }, { labels: { "herdr.tab": "Scout" } }] });
+				return reply({ terminals: [{ labels }, { labels: { "herdr.tab": "Scout" } },
+					...Array.from({ length: siblings }, (_, n) => ({ parent: "t1", labels: { "herdr.tab": `Other ${n}` } }))] });
 			}
 			if (method === "terminal.get") {
 				if (params.terminal === "t1") return reply({ address: "t1", pid: sourcePid, state: "live", created_ms: 10, labels });
@@ -75,6 +81,7 @@ async function fakeCore(labels: Record<string, string> = {}) {
 			staged.once("spawn", () => {
 				target = { address: "t2", pid: staged!.pid, state: "live", created_ms: 20,
 					parent: params.parent, argv: params.argv, cwd: params.cwd, rm: params.rm, keep: params.keep,
+					labels: params.labels, status: { state: "blocked", msg: "private" },
 					notify: !params.no_notify, die_with_parent: !params.outlive_parent };
 				reply(target);
 			});
@@ -103,13 +110,13 @@ async function eventually(check: () => unknown | Promise<unknown>) {
 	assert.fail("condition not reached");
 }
 
-async function stage(core: Awaited<ReturnType<typeof fakeCore>>, runId: string, interruptList = false) {
+async function stage(core: Awaited<ReturnType<typeof fakeCore>>, runId: string, interruptList = false, nested = false) {
 	const paths = await prepareRunArtifactPaths({ rootDir: path.join(core.root, "runs"), runId });
 	const source = await resolveHerdrCoreSource(core.env);
 	assert.ok(source);
 	const intent = {
 		version: 2, runId, terminalMode: "herdr-core", parentSessionId: "session", parentPid: process.pid,
-		tabLabel: `pi-subagent:${runId}:scout`,
+		tabLabel: `pi-subagent:${runId}:scout`, ...(nested ? { parentRunId: "parent-run" } : {}),
 		parentStartedAt: getCurrentProcessStartedAt(), workingDirectory: core.root, source,
 		childSessionFile: paths.childSessionPath, createdAt: 1, brokerNonce: "a".repeat(43),
 		runtimePath: runtime, runtimeInterpreterPath: runtime, backendPath: runtime, brokerEntrypoint: broker,
@@ -227,10 +234,36 @@ test("Core broker gates direct argv behind exact durable allocation and only clo
 		assert.equal(await closeHerdrCoreTerminal(target), false);
 		core.setCoreId(CORE_ID);
 		assert.deepEqual(await inspectHerdrCoreTerminal(target), { exists: true, exited: false });
+		assert.deepEqual(await inspectHerdrCoreTerminal(target, true), { exists: true, exited: false, coreTab: "Scout #2", coreStatus: "blocked" });
+		const rows = new Map([
+			["t2", { pid: target.rootPid, created: target.createdMs, parent: "t1", state: "working" }],
+			["t3", { pid: process.pid, created: 20, parent: "t2", state: "working" }],
+		]);
+		const read = (live = true) => readCoreScreen(target, ["t2", "t3"], () => true, rows, { matchesLiveBranch: async () => live });
+		assert.equal(await read(), "nested screen");
+		assert.equal(await read(false), undefined);
+		rows.get("t3")!.created++;
+		assert.equal(await read(), undefined);
+		assert.equal(core.requests.filter(r => r.method === "terminal.read").length, 1);
 		assert.equal(await closeHerdrCoreTerminal(target), true);
 		assert.deepEqual(await inspectHerdrCoreTerminal(target), { exists: false });
 		assert.equal(core.requests.filter(({ method }) => method === "terminal.run").length, 1);
 	} finally { await core.dispose(); }
+});
+
+test("Core nested, overflow and invalid spaces use title-only workers without changing parentage", async () => {
+	if (!linux) return;
+	for (const [space, siblings, nested, lists] of [["workspace", 0, true, 0], ["workspace", 5, false, 1], ["bad\u202espace", 0, false, 0]] as const) {
+		const core = await fakeCore({ "herdr.space": space }, siblings);
+		try {
+			await stage(core, "core-worker", false, nested);
+			const runs = core.requests.filter(req => req.method === "terminal.run");
+			assert.equal(runs.length, 1);
+			assert.equal(runs[0].params.parent, "t1");
+			assert.deepEqual(runs[0].params.labels, { "herdr.title": "Scout" });
+			assert.equal(core.requests.filter(req => req.method === "terminal.list").length, lists);
+		} finally { await core.dispose(); }
+	}
 });
 
 test("an interrupted Linux broker releases its tab reservation", async () => {
@@ -381,7 +414,7 @@ for (const action of ["abort", "shutdown", "after resume"] as const) {
 			await eventually(() => classifyParentProcessIdentity(binding!.pid, binding!.startedAt) === "dead");
 			const [request] = core.requests.filter(({ method }) => method === "terminal.run");
 			assert.ok(request, "owner still cleans up its committed wrapper");
-			assert.equal(request.params.labels, undefined, "do not invent a workspace for an unlabelled parent");
+			assert.deepEqual(request.params.labels, { "herdr.title": "Worker" }, "do not invent a workspace for an unlabelled parent");
 		}, false);
 	});
 }

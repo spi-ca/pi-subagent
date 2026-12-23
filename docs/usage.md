@@ -248,6 +248,7 @@ root parent에서는 도구 schema를 늘리지 않는 관리 명령도 제공�
 ```text
 /subagents
 /subagents list
+/subagents tree
 /subagents doctor
 /subagents cancel <full-id>
 /subagents details <full-id>
@@ -256,7 +257,21 @@ root parent에서는 도구 schema를 늘리지 않는 관리 명령도 제공�
 /subagents promote <run-id>
 ```
 
-`cancel`과 `details`는 exact full ID만 받으며 prefix를 추측하지 않습니다. `doctor`는 사람이 읽는 session-local 진단이고, scheduler의 고정 크기 집계도 표시합니다. 인수 없는 TUI 명령은 식별·상태·미리보기 중심의 최대 32항목 선택기를 엽니다. 명시적 `list`와 비-TUI 목록은 이 상한이나 공통 4항목 상한을 적용하지 않고 보존된 invocation·interactive surface를 모두 정확한 전체 ID와 함께 표시합니다. 실행 중 background job을 고르면 `Details` 또는 `Steer running child`를 선택할 수 있습니다. steering은 현재 관찰된 실행 leaf 선택 → 최대 512 UTF-8 바이트 메시지 입력 순서이며 단일 job은 leaf 선택을 생략합니다. native TUI에서만 이 흐름을 열고 RPC·JSON·print는 기존 목록 동작을 유지합니다. 각 선택창/입력을 취소하면 전송하지 않으며, 입력 중 완료·취소·세션/handle 교체가 발생하면 fresh 검증으로 거부합니다. 성공 알림도 child inbox 접수만 뜻합니다. 선택기에서 생략된 대상도 이 목록의 ID로 details·cancel·focus·keep·promote를 요청할 수 있으며, 실제 지원·권한 검사는 기존 명령이 수행합니다. 시각·추가 기술 정보는 details나 선택기의 상세 알림에서 확인합니다. session footer는 0이 아닌 상태·scheduler 대기 건수만 표시합니다. 취소 확인창과 후속 알림은 요청과 실제 terminal 종료를 구분합니다. interactive의 managed/kept/detached 등은 **ownership** 표시이지 실행·완료 증거가 아닙니다. interactive target의 focus·keep·promote와 recovery/ownership 경계는 [설정](./configuration.md)을 따르며, machine-readable tool 결과 계약을 바꾸지 않습니다.
+`/subagents`에서 호출 그룹을 고르면 `Details`로 해당 그룹만, `Full tree`로 전체를 볼 수 있습니다. `Open screen`은 Core에서 직계 자식과 관측된 하위 worker를 함께 보여 줍니다. 대상을 고르면 부모 Pi의 기본 테마를 사용하는 읽기 전용 팝업에서 현재 화면을 확인합니다. `r`로 새로 읽고, 방향키와 Page Up/Down으로 이동하고, Esc로 부모 화면으로 돌아갑니다. 외부 입력과 자동 갱신은 없습니다. 화면에 민감한 출력이 포함될 수 있으므로 공유 중에는 주의하세요. 실시간 조작은 hc-tui의 Agents 패널에서 worker 행을 선택하세요. Core 직계 자식의 상세 진단에는 같은 세션의 `herdr-core attach t…` 방법도 표시합니다. 다른 backend에서는 지원되는 경우 직계 자식으로 포커스를 이동하고, 아니면 진단을 표시합니다. `Cancel group`은 확인 후 해당 호출에 취소를 요청합니다. 개별 병렬 leaf 취소는 지원하지 않습니다. 종료된 background 호출은 `View result`로 현재 브랜치에 보존된 결과를 확인하세요.
+
+```text
+/subagents tree
+G1 · 2 parallel agents · background · running
+↳ scout · working · 12.00s · t2 · task 1
+  ↳ ! reviewer · waiting · 3.00s · t5 · g1
+↳ scout #2 · working · 10.00s · t3 · task 2
+```
+
+- `G`는 부모 프로세스 내 호출 번호이고 하위 `g`는 해당 직계 부모 안에서만 의미가 있습니다. 역할 뒤 `#2`는 같은 호출에서 두 번째로 등록한 역할입니다. 공간 전체의 빈 번호를 쓰는 외부 탭과 다를 수 있습니다. 제어에는 전체 ID만 사용합니다.
+- 트리는 마지막 관측값입니다. Pi TUI에서는 같은 읽기 전용 팝업을 사용합니다. 한 번에 최대 256개 leaf를 표시합니다. Linux/macOS의 같은 permit 트리에서 새 버전의 직계 부모가 보고한 하위 항목만 연결합니다. 누락·구버전·지원하지 않는 환경에서는 보이지 않는 자식이 있을 수 있습니다. 하위 항목은 조회 전용이며 부모가 끝났는데 최종 상태가 없으면 `unknown`입니다.
+- `queued`는 실행 슬롯이나 permit 대기, `starting`은 launch 준비, `working`은 실행 시작 이후를 뜻합니다. Core 조회에서 확인한 `blocked`는 `waiting`, `error`는 `native error`로 표시합니다. 조회 실패는 종료가 아닙니다. `blocked report`·`question`은 자식이 직접 보고한 내용의 종류로, 승인 요청이라는 뜻이 아닙니다. 팝업에서 `r`을 누르거나 화면을 다시 열면 갱신합니다.
+
+`cancel`과 `details`는 exact full ID만 받으며 prefix를 추측하지 않습니다. `doctor`는 사람이 읽는 session-local 진단이고, scheduler의 고정 크기 집계도 표시합니다. 인수 없는 TUI 명령은 식별·상태·미리보기 중심의 최대 32항목 선택기를 엽니다. 명시적 `list`와 비-TUI 목록은 이 상한이나 공통 4항목 상한을 적용하지 않고 보존된 invocation·interactive surface를 모두 정확한 전체 ID와 함께 표시합니다. 실행 중 background job을 고르면 `Details` 또는 `Steer running child`를 선택할 수 있습니다. steering은 현재 관찰된 실행 leaf 선택 → 최대 512 UTF-8 바이트 메시지 입력 순서이며 단일 job은 leaf 선택을 생략합니다. native TUI에서만 이 흐름을 열고 RPC·JSON·print는 기존 목록 동작을 유지합니다. 각 선택창/입력을 취소하면 전송하지 않으며, 입력 중 완료·취소·세션/handle 교체가 발생하면 fresh 검증으로 거부합니다. 성공 알림도 child inbox 접수만 뜻합니다. 선택기에서 생략된 대상도 이 목록의 ID로 details·cancel·focus·keep·promote를 요청할 수 있으며, 실제 지원·권한 검사는 기존 명령이 수행합니다. 시각·추가 기술 정보는 details나 선택기의 상세 알림에서 확인합니다. session footer의 `Agents`는 직계 leaf, `Groups`는 invocation 집계이므로 둘을 더하지 않습니다. 실행 중인 leaf가 없으면 기존 그룹 상태 요약을 사용합니다. 취소 확인창과 후속 알림은 요청과 실제 terminal 종료를 구분합니다. interactive의 managed/kept/detached 등은 **ownership** 표시이지 실행·완료 증거가 아닙니다. interactive target의 focus·keep·promote와 recovery/ownership 경계는 [설정](./configuration.md)을 따르며, machine-readable tool 결과 계약을 바꾸지 않습니다.
 
 ## 권장 패턴
 

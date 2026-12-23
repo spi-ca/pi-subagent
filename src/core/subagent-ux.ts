@@ -64,7 +64,7 @@ export interface SubagentUxPartialUpdate {
 }
 
 export type SubagentsCommand =
-  | { readonly kind: "list" }
+  | { readonly kind: "list" | "tree" }
   | { readonly kind: "doctor" }
   | { readonly kind: "cancel" | "details" | "focus" | "keep" | "promote"; readonly id: string };
 
@@ -356,6 +356,7 @@ export function parseSubagentsCommand(raw: unknown): SubagentsCommand | null {
   if (typeof raw !== "string") return null;
   const input = raw.trim();
   if (input === "" || input === "list") return { kind: "list" };
+  if (input === "tree") return { kind: "tree" };
   if (input === "doctor") return { kind: "doctor" };
   const match = /^(cancel|details|focus|keep|promote) ([^\s]+)$/u.exec(input);
   return match && validCommandId(match[2]) ? { kind: match[1] as "cancel" | "details" | "focus" | "keep" | "promote", id: match[2] } : null;

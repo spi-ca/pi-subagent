@@ -71,7 +71,7 @@ import {
   type HerdrPaneSubscription,
   type HerdrAgentWaitObserver,
 } from "./herdr.js";
-import { closeHerdrCoreTerminal, inspectHerdrCoreTerminal, isHerdrCoreChildOfTarget, resolveHerdrCoreSource, type HerdrCoreTarget } from "./herdr-core.mjs";
+import { closeHerdrCoreTerminal, readCoreScreen, inspectHerdrCoreTerminal, isHerdrCoreChildOfTarget, resolveHerdrCoreSource, type HerdrCoreTarget } from "./herdr-core.mjs";
 import {
   getInteractivePaneBackend,
   type InteractivePaneMode,
@@ -1545,7 +1545,7 @@ export function createInteractiveResultMutationQueueForTest(): { run<T>(operatio
   return createInteractiveResultMutationQueue();
 }
 
-export async function inspectInteractiveRunForUx(runId: string): Promise<(InteractiveRunUxSnapshot & { exists?: boolean; exited?: boolean; title?: string; titleState?: "matching" | "changed" | "unavailable"; focusSupported: boolean; promoteSupported: boolean }) | null> {
+export async function inspectInteractiveRunForUx(runId: string): Promise<(InteractiveRunUxSnapshot & { coreTab?: string; coreStatus?: string; exists?: boolean; exited?: boolean; title?: string; titleState?: "matching" | "changed" | "unavailable"; focusSupported: boolean; promoteSupported: boolean }) | null> {
   const run = activeInteractiveRuns.get(runId);
   if (!run) return null;
   // Active V3 tmux UX reads resolve the currently accepted lease backend at
@@ -1558,7 +1558,16 @@ export async function inspectInteractiveRunForUx(runId: string): Promise<(Intera
     ? await (uxBackend.inspectForUx?.(run.handle) ?? uxBackend.inspect(run.handle)).catch(() => undefined)
     : undefined;
   const titleState = !pane?.title ? "unavailable" : isInteractiveTitleMatchingBase(pane.title, run.surfaceTitle) ? "matching" : "changed";
-  return Object.freeze({ ...interactiveSnapshot(run), ...(pane ? { exists: pane.exists, ...(pane.exited === undefined ? {} : { exited: pane.exited }) } : {}), title: run.surfaceTitle, titleState, focusSupported: run.focusSupported, promoteSupported: Boolean(run.paths) });
+  return Object.freeze({ ...interactiveSnapshot(run), ...(pane?.coreTab ? { coreTab: pane.coreTab } : {}), ...(pane?.coreStatus ? { coreStatus: pane.coreStatus } : {}), ...(pane ? { exists: pane.exists, ...(pane.exited === undefined ? {} : { exited: pane.exited }) } : {}), title: run.surfaceTitle, titleState, focusSupported: run.focusSupported, promoteSupported: Boolean(run.paths) });
+}
+
+export async function previewCoreRun(runId: string, invocationId: string, pathIds: readonly string[], sessionCurrent: () => boolean,
+  selected: Parameters<typeof readCoreScreen>[3], authority: Parameters<typeof readCoreScreen>[4]) {
+  const run = activeInteractiveRuns.get(runId);
+  if (!run || run.invocationId !== invocationId || run.handle.mode !== "herdr-core") return;
+  const current = () => sessionCurrent() && activeInteractiveRuns.get(runId) === run
+    && (run.ownership === "managed" || run.ownership === "kept");
+  return readCoreScreen(run.handle.native, pathIds, current, selected, authority).catch(() => undefined);
 }
 
 export async function focusInteractiveRun(runId: string): Promise<boolean> {
@@ -4933,6 +4942,8 @@ function buildTreePermitChildEnv(treePermitLease: TreePermitLease | undefined, r
 }
 
 export interface RunAgentOptions {
+  /** Local presentation only, after successful launch. */
+  onWorking?: (coreTerminalId?: string) => void;
   /** Fallback working directory when the task doesn't specify one. */
   cwd: string;
   /** All available agent configs. */
@@ -5227,6 +5238,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       result,
       agent,
       invocationId,
+      onWorking: opts.onWorking,
       onSteeringReady: opts.onSteeringReady,
       onParentReport: parentReportServer ? opts.onParentReport : undefined,
       parentReportServer,
@@ -5355,7 +5367,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     const effectiveCwd = taskCwd ?? cwd;
     applyChildProjectIsolation(piArgs, effectiveCwd);
     return await runAgentInline({
-      result, cwd, taskCwd, piArgs, signal, steeringEnv, onUpdate: emitUpdate,
+      result, cwd, taskCwd, piArgs, signal, steeringEnv, onUpdate: emitUpdate, onWorking: opts.onWorking,
       parentDepth, parentAgentStack, maxDepth, maxActive, limits, preventCycles,
       interactivePaneLayout, trustedProjectRoots, deniedProjectRoots, makeDetails,
       inheritedApiKeyBinding, inheritedApiKeyAgentDir, phase0LiveProofEnv, assistantSignatureIndexDir: taskTmpDir,
@@ -5372,6 +5384,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
 }
 
 interface RunAgentExecutionOptions {
+  onWorking?: RunAgentOptions["onWorking"];
   result: SingleResult;
   cwd: string;
   taskCwd?: string;
@@ -6000,6 +6013,7 @@ async function runAgentInline(opts: RunAgentExecutionOptions): Promise<SingleRes
     await forkSourceOwnership?.markTerminal(forkChildId!, "launch-failed").catch(() => undefined);
     return normalizeCompletedResult(result, false);
   }
+  try { opts.onWorking?.(); } catch { /* non-authoritative display */ }
   const { exitCode, wasAborted } = await monitorInlineProcess(proc, result, signal, onUpdate, assistantSignatureIndex, outputLimitBytes, childStartedAt, SIGKILL_TIMEOUT_MS, Boolean(opts.steeringEnv));
   result.exitCode = exitCode;
   if (treePermitLease && proc.exitCode === null && proc.signalCode === null) {
@@ -6030,6 +6044,7 @@ async function runAgentInline(opts: RunAgentExecutionOptions): Promise<SingleRes
 }
 
 interface RunAgentInInteractivePaneOptions {
+  onWorking?: RunAgentOptions["onWorking"];
   onSteeringReady?: (handle: SteeringHandle | undefined) => void;
   /** Only the exact current background parent supplies this leaf binding. */
   onParentReport?: ParentReportSubmit;
@@ -7348,6 +7363,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
       }
     }
 
+    try { options.onWorking?.(handle.mode === "herdr-core" ? handle.native.terminalId : undefined); } catch { /* non-authoritative display */ }
     const activePaths = paths;
     const activeTmuxHandle = handle.mode === "tmux-pane" ? handle.native : null;
     if (tmuxControlEnabled && activeTmuxHandle) {

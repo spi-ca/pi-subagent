@@ -71,6 +71,27 @@ function consumer(events: ReturnType<typeof bus>, id: "pi-cmux-presence" | "pi-h
 }
 
 describe("V2 subagent presence producer", () => {
+  test("direct blocked attention preserves counts, dedupes, defers to failure and clears on cancellation", () => {
+    const events = bus();
+    const accepted = consumer(events, "pi-herdr-presence", "blocked-epoch");
+    const value = producer(events, () => ({ active: 1, queued: 0 }), { hasBlockedReport: id => id === "private-id" });
+    const active = [{ id: "private-id", status: "running" as const }];
+    const latest = () => accepted.at(-1) as Extract<PresenceEventV2, { state: string }>;
+    assert.equal(value.publish(snapshot([], active)), true);
+    assert.equal(latest().state, "waiting");
+    assert.equal(latest().attention?.reason, "blocked");
+    assert.equal(latest().attention?.occurrence, "new");
+    assert.equal(latest().subagents?.running, 1);
+    assert.equal(value.publish(snapshot([], active)), false);
+    value.publish(snapshot([], [...active, { id: "b", status: "running" }]));
+    assert.equal(latest().attention?.occurrence, "retained");
+    const failed = [{ id: "b", status: "failed" as const }];
+    value.publish(snapshot(failed, active));
+    assert.equal(latest().attention?.reason, "failure");
+    value.publish(snapshot(failed, [{ id: "private-id", status: "cancelling" }]));
+    assert.equal(latest().attention, undefined);
+    assert.doesNotMatch(JSON.stringify(accepted), /private-id/);
+  });
   test("publishes an epoch-neutral structured aggregate with determinate progress only", () => {
     const events = bus();
     consumer(events, "pi-cmux-presence", "structured-epoch");

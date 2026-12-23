@@ -601,6 +601,22 @@ export class TreePermitAuthority {
     }, false);
   }
 
+  /** Read-only proof for a user-requested screen. No tokens or lease IDs leave the authority. */
+  async matchesLiveBranch(depth: number, matches: (index: number, pid: number, startedAt: number) => boolean): Promise<boolean> {
+    if (!Number.isInteger(depth) || depth < 1 || depth > 16) return false;
+    const snapshot = await loadStableLatestSnapshot(this.authorityDir, await this.#readManifest());
+    let parent = this.#currentIdentity();
+    if (!snapshot || !parent) return false;
+    for (let i = 0; i < depth; i++) {
+      const candidates = snapshot.state.leases.filter(lease => lease.state !== "RESERVED" && lease.reservedBy
+        && sameIdentity(lease.reservedBy, parent!) && !sameIdentity(lease.owner, parent!)
+        && matches(i, lease.owner.pid, lease.owner.startedAt));
+      if (candidates.length !== 1 || this.#classify(candidates[0].owner) !== "live") return false;
+      parent = candidates[0].owner;
+    }
+    return true;
+  }
+
   /** @internal Check that this exact child lease has already released itself. */
   async _leaseAbsent(lease: TreePermitLease): Promise<boolean> {
     const manifest = await this.#readManifest();

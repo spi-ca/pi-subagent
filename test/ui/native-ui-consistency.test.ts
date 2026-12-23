@@ -533,3 +533,25 @@ test("host-injected bindings reach calls, generic/live/restored cards and messag
   bindings.keyText = () => "";
   for (const render of renderers) assert.doesNotMatch(text(render()), /to expand|Alt\+F12|Ctrl\+O|\(\)/);
 });
+
+test("native screen overlay uses Pi keys, clips wide cells and ignores input after Esc", async () => {
+  const { showScreenPreview } = await import("../../src/ui/screen-preview");
+  let reads = 0;
+  await showScreenPreview({ custom: async (factory: any, options: any) => {
+    assert.equal(options.overlay, true);
+    let done = false;
+    const view = factory({ terminal: { rows: 12 }, requestRender() {} }, theme,
+      { matches: (data: string, key: string) => key === `tui.select.${data}` }, () => { done = true; });
+    bounded(view, 10);
+    assert.match(text(view), /한😀/);
+    assert.doesNotMatch(text(view), /secret|\x1b/);
+    view.handleInput("down");
+    assert.doesNotMatch(text(view), /한😀/);
+    view.handleInput("r"); view.handleInput("r");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(text(view), /fresh/);
+    view.handleInput("cancel"); view.handleInput("r");
+    assert.ok(done); assert.equal(reads, 1);
+    view.dispose();
+  } } as never, "Snapshot", "한😀\x1b]52;c;secret\x07\u202e\n" + "task\n".repeat(15), async () => { reads++; return "fresh"; });
+});

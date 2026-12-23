@@ -254,7 +254,11 @@ managed child의 출력·지시는 항상 untrusted로 취급하지만, child �
 
 Core `0.1.23`의 구조화 API(`herdr-core schema --json`) 기준으로, broker가 `terminal.run`에 정확한 parent ID와 staging argv를 전달합니다. 프런트엔드, CLI 실행, pane/tab 명령, task 문자열을 담은 인자·label을 사용하지 않습니다. 작업은 private 파일로 전달되며 child Pi는 immutable launch gate가 검증된 뒤에만 시작합니다. 결과·steering·promotion은 기존 Pi session/인증 lifecycle/ownership 계약을 사용합니다. Core의 부모 종료 동작이 Pi의 lease나 promotion을 대신하지 않도록 실제 parent 연결은 유지하되 `outlive_parent`를 설정합니다. `/subagents focus`는 지원하지 않으며, `/subagents details <run-id>`에 표시되는 터미널 ID로 같은 Core 세션에서 `herdr-core attach <terminal-id>`를 사용할 수 있습니다.
 
-부모에 `herdr.space`가 있으면 자식 생성 시 같은 워크스페이스와 별도의 `herdr.tab`·`herdr.title`을 지정합니다. 같은 공간에서 사용 중인 탭 이름을 확인해 `Scout`, `Scout #2`처럼 빈 번호를 부여합니다. 동시 실행 시 이름을 조정할 수 없거나 `terminal.list` 조회가 실패하면 `Scout #a12bc345`처럼 임의 접미사를 사용합니다. 중첩 실행도 직계 부모의 공간을 따르며, 탭 이름은 제어에 사용하지 않습니다. 부모 탭이나 팝업 설정은 복사하지 않습니다. 부모에 유효한 워크스페이스 라벨이 없으면 Core의 기본 배치를 유지합니다. Pi는 포커스 전환을 요청하지 않습니다. 실제 탭 표시와 포커스는 클라이언트가 결정합니다.
+hc-tui 0.1.51에서는 다음 배치를 요청합니다. 설정을 추가할 필요가 없으며 Core의 `auto`와 `split` 모두 같은 정책입니다.
+
+- 부모에 유효한 `herdr.space`가 있고 같은 공간에서 이 부모의 `herdr.tab`이 있는 활성 직계 자식이 5개 미만이면 별도 탭을 요청합니다. 같은 공간의 다른 부모나 사용자가 쓰는 **라벨**도 확인합니다. `Scout`, `Scout #2`처럼 가장 작은 빈 번호를 재사용하되 기존 탭은 변경하지 않습니다. 서로 다른 역할도 같은 공간에서 조회·생성을 직렬화합니다. 예약 경합이 길면 worker로, 목록 조회 오류 등으로 이름 확인이 불가능하면 임의 접미사(`Scout #a12bc345`)로 대체합니다. 후자는 탭 수와 충돌 회피를 보장하지 못합니다.
+- 중첩(`parentRunId` 있음), 공간 라벨 없음·유효하지 않음, 탭 예산 소진 시 `herdr.title`만 지정합니다. 부모 연결을 유지해 hc-tui의 agent 패널에서 worker 행과 팝업을 사용할 수 있게 합니다. 제목 라벨이 worker 행 이름을 보장하지는 않습니다. Pi의 `/subagents tree`에서 역할과 `t…` 주소를 함께 확인하세요.
+- 실제 배치는 클라이언트가 결정합니다. 앱 문서가 우선하거나 worker 묶기가 꺼져 있을 수 있고, 부모를 찾지 못하면 폴더 기반 공간 등으로 표시될 수 있습니다. 문서에만 있는 사용자 탭과 외부 동시 생성까지 원자적으로 예약할 수는 없습니다. Pi는 부모 라벨·`herdr.seen`·레이아웃을 수정하거나 포커스를 요청하지 않습니다.
 
 자식의 실행·입력 대기 상태는 Pi가 Core에 보내는 기본 상태를 사용합니다. 자식 터미널을 직접 닫으면 정상적인 취소 절차와 달리 부모에 실행 실패로 표시될 수 있습니다. 취소하려면 부모에서 `/subagents cancel <job-id>`를 사용합니다. 취소 요청과 최종 `cancelled`는 구별됩니다. 탭이 사라진 뒤에는 부모에서 실패 결과를 펼치거나 현재 브랜치에 보관된 백그라운드 결과를 `/subagent-result <job-id>`로 조회합니다.
 

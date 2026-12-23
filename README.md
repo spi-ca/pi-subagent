@@ -4,14 +4,14 @@ Pi에서 전문화된 하위 에이전트에게 작업을 위임하는 확장 �
 
 저장소: <https://github.com/spi-ca/pi-subagent>
 
-> Presence는 shared [`@pi/presence` protocol (v2-20261013-1)](https://github.com/spi-ca/pi-presence/tree/v2-20261013-1)을 사용하며, 네 extension이 동일한 `github:spi-ca/pi-presence#v2-20261013-1` release tag를 사용합니다.
+> Presence는 shared [`@pi/presence` protocol (v2-20261223-1)](https://github.com/spi-ca/pi-presence/tree/v2-20261223-1)을 사용하며, 같은 런타임의 모든 extension이 동일한 `github:spi-ca/pi-presence#v2-20261223-1` release tag를 사용합니다.
 
 ## 제공 기능
 
 - 단일 작업, 병렬 작업, 순차 체인을 `spawn` 또는 `fork` 컨텍스트로 위임합니다.
 - 호출마다 모델을 선택할 수 있으며, 병렬·체인에서는 각 작업 항목의 `model`이 에이전트 파일 기본값을 덮어씁니다.
 - `background: true`는 즉시 반환하고 최종 결과를 steer 메시지로 전달합니다.
-- cmux, Herdr, tmux에서는 interactive child Pi TUI를 사용하고, 다른 환경에서는 inline으로 실행합니다. 자동 선택과 안전한 실패 경계는 [설정](docs/configuration.md#실행-환경)을 참고하세요.
+- Herdr Core, cmux, Herdr, tmux에서는 interactive child Pi TUI를 사용하고, 다른 환경에서는 inline으로 실행합니다. 자동 선택과 안전한 실패 경계는 [설정](docs/configuration.md#실행-환경)을 참고하세요.
 - Linux/macOS에서는 root parent와 nested child를 합친 tree-wide active cap을 적용합니다. Windows는 process-local scheduler로 fallback합니다.
 - 프로젝트 `.pi/agents`는 Pi가 현재 프로젝트를 신뢰한 경우에만 사용합니다.
 
@@ -82,7 +82,7 @@ Pi에서 첫 작업을 위임합니다.
 
 ## 실행과 신뢰 경계
 
-명시적 `PI_SUBAGENT_TERMINAL_MODE`가 없으면 실행 환경은 **cmux → Herdr → tmux → inline** 순으로 선택합니다. terminal backend를 선택한 뒤 검증에 실패하면 다른 backend나 inline으로 조용히 바꾸지 않습니다. `PI_SUBAGENT_TERMINAL_MODE`, `auto`/`split` layout, Pi 최소 버전과 문제 해결은 [실행 환경](docs/configuration.md#실행-환경)을 참고하세요.
+명시적 `PI_SUBAGENT_TERMINAL_MODE`가 없으면 실행 환경은 **검증된 Herdr Core → cmux → Herdr → tmux → inline** 순으로 선택합니다. terminal backend를 선택한 뒤 검증에 실패하면 다른 backend나 inline으로 조용히 바꾸지 않습니다. `PI_SUBAGENT_TERMINAL_MODE`, `auto`/`split` layout, Pi 최소 버전과 문제 해결은 [실행 환경](docs/configuration.md#실행-환경)을 참고하세요.
 
 기본 보호 장치는 최대 위임 깊이 `5`, 순환 위임 방지, 호출 크기·동시성·백그라운드 한계입니다. 프로젝트 에이전트와 프로젝트 `pi-subagent.json`은 신뢰된 프로젝트에서만 읽습니다. 정확한 우선순위와 제한값은 [설정](docs/configuration.md)을 참고하세요.
 

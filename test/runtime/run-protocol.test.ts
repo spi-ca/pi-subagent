@@ -228,6 +228,25 @@ describe("run protocol", () => {
 		assert.equal(classifyParentProcessIdentity(0, startedAt), "unknown");
 	});
 
+	test("probes the same macOS start tuple under different local time zones", () => {
+		if (process.platform !== "darwin") return;
+		const originalZone = process.env.TZ;
+		const originalLocale = process.env.LC_ALL;
+		try {
+			process.env.TZ = "UTC";
+			process.env.LC_ALL = "C";
+			const startedAt = getCurrentProcessStartedAt();
+			assert.ok(startedAt);
+			process.env.TZ = "Pacific/Honolulu";
+			process.env.LC_ALL = "fr_FR.UTF-8";
+			assert.equal(getCurrentProcessStartedAt(), startedAt);
+			assert.equal(classifyParentProcessIdentity(process.pid, startedAt), "live");
+		} finally {
+			if (originalZone === undefined) delete process.env.TZ; else process.env.TZ = originalZone;
+			if (originalLocale === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = originalLocale;
+		}
+	});
+
 	test("rejects malformed or non-private ownership markers", async () => {
 		if (process.platform === "win32") return;
 		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-protocol-"));
@@ -898,7 +917,7 @@ describe("run protocol", () => {
 		assert.equal(parseLinuxProcessIdentity("123 (worker) S 1"), null);
 		assert.equal(parseLinuxProcessIdentity(linux("S").replace("4242", "42.42")), null);
 
-		const darwinStartedAt = Date.parse("Mon Jan 02 03:04:05 2006");
+		const darwinStartedAt = Date.parse("Mon Jan 02 03:04:05 2006 UTC");
 		for (const stat of ["R", "Ss+", "D", "I", "T", "U<"]) {
 			assert.deepEqual(parseDarwinProcessIdentity(`${stat}   Mon Jan 02 03:04:05 2006`), { startedAt: darwinStartedAt, isZombie: false });
 		}

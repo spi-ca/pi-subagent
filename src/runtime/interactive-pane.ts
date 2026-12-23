@@ -1,4 +1,5 @@
-import type { TerminalMode } from "../core/types.js";
+import { getDefaultTerminalModeFromEnv, hasHerdrCoreIdentityMarkers, isTerminalMode, SUBAGENT_TERMINAL_MODE_ENV, type TerminalMode } from "../core/types.js";
+import { inspectHerdrCoreTerminal, parseHerdrCoreEnvironment, resolveHerdrCoreSource, type HerdrCoreTarget } from "./herdr-core.mjs";
 import {
 	closeHerdrPane,
 	createHerdrSplit,
@@ -28,7 +29,15 @@ import {
 	type TmuxPaneHandle,
 } from "./tmux.js";
 
-export type InteractivePaneMode = Extract<TerminalMode, "cmux-pane" | "tmux-pane" | "herdr-pane">;
+export type InteractivePaneMode = Exclude<TerminalMode, "inline">;
+
+/** Keep display-only inference synchronous; real auto-selection requires a
+ * read-only Core handshake plus proof that the caller descends from the PTY root. */
+export async function resolveInteractiveTerminalMode(env: NodeJS.ProcessEnv = process.env, platform = process.platform): Promise<TerminalMode> {
+	const fallback = getDefaultTerminalModeFromEnv(env, platform);
+	if (isTerminalMode(env[SUBAGENT_TERMINAL_MODE_ENV]) || (platform !== "linux" && platform !== "darwin")) return fallback;
+	return await resolveHerdrCoreSource(env) ? "herdr-core" : fallback;
+}
 
 export interface InteractivePanePlacementDiagnostics {
 	layout: "auto" | "split";
@@ -38,7 +47,8 @@ export interface InteractivePanePlacementDiagnostics {
 export type InteractivePaneHandle =
 	| { mode: "cmux-pane"; native: CmuxSurfaceHandle; placement?: InteractivePanePlacementDiagnostics }
 	| { mode: "tmux-pane"; native: TmuxPaneHandle; placement?: InteractivePanePlacementDiagnostics }
-	| { mode: "herdr-pane"; native: HerdrPaneHandle; placement?: InteractivePanePlacementDiagnostics };
+	| { mode: "herdr-pane"; native: HerdrPaneHandle; placement?: InteractivePanePlacementDiagnostics }
+	| { mode: "herdr-core"; native: HerdrCoreTarget; placement?: never };
 
 export interface InteractivePaneSnapshot {
 	exists: boolean;
@@ -117,9 +127,11 @@ export const herdrInteractivePaneBackend: InteractivePaneBackend = {
 	mode: "herdr-pane",
 	availabilityError(env = process.env) {
 		if (process.platform === "win32") return "Interactive terminal pane backends are unavailable on Windows.";
+		if (hasHerdrCoreIdentityMarkers(env)) return "Legacy Herdr pane mode is unavailable under Herdr Core; use herdr-core instead.";
 		return parseHerdrEnvironment(env) ? null : "Herdr pane mode requires HERDR_ENV=1, an absolute HERDR_SOCKET_PATH, and exact workspace/tab/pane IDs.";
 	},
 	async launch(options) {
+		if (hasHerdrCoreIdentityMarkers()) throw new Error(this.availabilityError()!);
 		const layout = options.layout ?? "auto";
 		const create = layout === "auto" ? createHerdrTab : createHerdrSplit;
 		return {
@@ -148,6 +160,25 @@ export const herdrInteractivePaneBackend: InteractivePaneBackend = {
 	async focus(handle) {
 		return handle.mode === "herdr-pane" && await focusHerdrPane(handle.native);
 	},
+};
+
+export const herdrCoreInteractivePaneBackend: InteractivePaneBackend = {
+	mode: "herdr-core",
+	availabilityError(env = process.env) {
+		if (process.platform !== "linux" && process.platform !== "darwin") return "Herdr Core terminals require Linux or macOS.";
+		return parseHerdrCoreEnvironment(env) ? null : "Herdr Core mode requires a managed local terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET).";
+	},
+	async launch() {
+		throw new Error("Herdr Core terminal allocation requires the durable launch broker.");
+	},
+	async inspect(handle) {
+		return handle.mode === "herdr-core" ? await inspectHerdrCoreTerminal(handle.native) : undefined;
+	},
+	// The active runner uses the authenticated lifecycle channel for abort.
+	// Never send terminal input or mutate an address that could resolve by name.
+	async interrupt() { return false; },
+	// A terminal handle has no durable child or ownership evidence.
+	async close() { return false; },
 };
 
 export const tmuxInteractivePaneBackend: InteractivePaneBackend = {
@@ -197,5 +228,6 @@ export function getInteractivePaneBackend(mode: TerminalMode): InteractivePaneBa
 	if (mode === "cmux-pane") return cmuxInteractivePaneBackend;
 	if (mode === "tmux-pane") return tmuxInteractivePaneBackend;
 	if (mode === "herdr-pane") return herdrInteractivePaneBackend;
+	if (mode === "herdr-core") return herdrCoreInteractivePaneBackend;
 	return null;
 }

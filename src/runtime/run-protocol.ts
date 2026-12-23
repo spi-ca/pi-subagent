@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isValidTmuxWindowLabel } from "./tmux-window-label.mjs";
+import { bindsHerdrCoreAllocation, isHerdrCoreSource, isHerdrCoreTarget, type HerdrCoreSource, type HerdrCoreTarget } from "./herdr-core.mjs";
 import { getProcessGlobalCleanupCoordinator } from "./keyed-cleanup-coordinator.js";
 
 export const RUN_PROTOCOL_VERSION = 1 as const;
@@ -871,8 +872,7 @@ export function parseDarwinProcessIdentity(output: string): ProcessIdentity | nu
 	const state = stat?.[0];
 	const startedAtText = startedAtFields.join(" ");
 	if (!stat || !state || !DARWIN_LIVE_PROCESS_STATES.has(state) || !DARWIN_STAT_MODIFIERS.test(stat.slice(1)) || !DARWIN_LSTART.test(startedAtText)) return null;
-	// ps lstart has no zone. Canonicalize it as UTC so a broker/controller
-	// pair with different TZ environments still binds the same process.
+	// The probe requests UTC output; lstart omits the zone in that output.
 	const startedAt = Date.parse(`${startedAtText} UTC`);
 	if (!Number.isFinite(startedAt) || startedAt <= 0) return null;
 	return { startedAt, isZombie: false };
@@ -895,7 +895,7 @@ function probeDarwinProcessIdentity(processId: number, options: ProcessIdentityP
 	const timeout = resolveDarwinProcessIdentityProbeTimeout(options);
 	if (timeout === null) return null;
 	return spawnSync("/bin/ps", ["-o", "stat=", "-o", "lstart=", "-p", String(processId)], {
-		encoding: "utf8", timeout, maxBuffer: DARWIN_PROCESS_IDENTITY_PROBE_MAX_BUFFER,
+		encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" }, timeout, maxBuffer: DARWIN_PROCESS_IDENTITY_PROBE_MAX_BUFFER,
 	});
 }
 
@@ -1112,7 +1112,7 @@ export function cmuxIdsEqual(left: unknown, right: unknown): boolean {
 export const TMUX_PANE_ID_RE = /^%(?:0|[1-9][0-9]*)$/;
 export const TMUX_SESSION_ID_RE = /^\$(?:0|[1-9][0-9]*)$/;
 export const TMUX_WINDOW_ID_RE = /^@(?:0|[1-9][0-9]*)$/;
-type V2Mode = "cmux-pane" | "tmux-pane" | "herdr-pane";
+type V2Mode = "cmux-pane" | "tmux-pane" | "herdr-pane" | "herdr-core";
 /** Herdr IDs are opaque public protocol values, never shell/URL fragments. */
 /** `protocol` is the immutable result of the exact pre-allocation ping gate. */
 export type HerdrProtocolVersion = 19 | 20 | 22;
@@ -1174,8 +1174,9 @@ type LayoutHerdrLaunchIntentV2 = LaunchIntentV2Base & { terminalMode: "herdr-pan
 	| Extract<LayoutPlacementRequestV2, { placement: "herdr-split" }>
 	| (Extract<LayoutPlacementRequestV2, { placement: "herdr-new-tab" }> & { tabLabel: string })
 );
+type HerdrCoreLaunchIntentV2 = LaunchIntentV2Base & { terminalMode: "herdr-core"; source: HerdrCoreSource; workingDirectory: string };
 /** Legacy cmux records without control are diagnostic-only and never production mutation authority. */
-export type LaunchIntentV2 = LegacyCmuxLaunchIntentV2 | LegacyTmuxLaunchIntentV2 | HerdrLaunchIntentV2 | LayoutCmuxLaunchIntentV2 | LayoutTmuxLaunchIntentV2 | LayoutHerdrLaunchIntentV2;
+export type LaunchIntentV2 = HerdrCoreLaunchIntentV2 | LegacyCmuxLaunchIntentV2 | LegacyTmuxLaunchIntentV2 | HerdrLaunchIntentV2 | LayoutCmuxLaunchIntentV2 | LayoutTmuxLaunchIntentV2 | LayoutHerdrLaunchIntentV2;
 export interface BrokerClaimV2 { version: 2; runId: string; brokerNonce: string; pid: number; brokerStartedAt?: number; claimedAt: number }
 export interface ResidualRiskV2 { version: 2; runId: string; reason: "possible-unrecorded-allocation"; recordedAt: number }
 /** Not an allocation-unknown quarantine: this binds the already recorded Herdr target. */
@@ -1186,7 +1187,8 @@ type HerdrAllocationRecordV2 = { version: 2; runId: string; terminalMode: "herdr
 type LayoutCmuxAllocationRecordV2 = LegacyCmuxAllocationRecordV2 & { control?: CmuxControlTransportV2 } & Extract<LayoutAllocationFieldsV2, { placement: "cmux-split" | "cmux-new-surface" }>;
 type LayoutTmuxAllocationRecordV2 = LegacyTmuxAllocationRecordV2 & Extract<LayoutAllocationFieldsV2, { placement: "tmux-split" | "tmux-new-window" }>;
 type LayoutHerdrAllocationRecordV2 = HerdrAllocationRecordV2 & Extract<LayoutAllocationFieldsV2, { placement: "herdr-split" | "herdr-new-tab" }>;
-export type AllocationRecordV2 = LegacyCmuxAllocationRecordV2 | LegacyTmuxAllocationRecordV2 | HerdrAllocationRecordV2 | LayoutCmuxAllocationRecordV2 | LayoutTmuxAllocationRecordV2 | LayoutHerdrAllocationRecordV2;
+type HerdrCoreAllocationRecordV2 = { version: 2; runId: string; terminalMode: "herdr-core"; target: HerdrCoreTarget; allocatedAt: number };
+export type AllocationRecordV2 = HerdrCoreAllocationRecordV2 | LegacyCmuxAllocationRecordV2 | LegacyTmuxAllocationRecordV2 | HerdrAllocationRecordV2 | LayoutCmuxAllocationRecordV2 | LayoutTmuxAllocationRecordV2 | LayoutHerdrAllocationRecordV2;
 export interface CommittedLaunchRecordV2 { version: 2; runId: string; terminalMode: V2Mode; allocationPath: string; childSessionFile: string; committedAt: number; ownership: "parent-owned" }
 export type DecisionV2 =
 	| { version: 2; runId: string; kind: "cancel"; decidedAt: number; reason: "parent-abort" | "ready-timeout" | "commit-timeout" }
@@ -1196,7 +1198,7 @@ export type BrokerStatusV2 =
 	| { version: 2; runId: string; writer: "broker"; pid: number; phase: "failed"; updatedAt: number; errorCode: "intent-invalid" | "allocation-failed" | "commit-failed" | "possible-unrecorded-allocation" | "launch-delivery-unknown" | "acceptance-handoff-unresolved" }
 	| { version: 2; runId: string; writer: "parent"; phase: "failed"; updatedAt: number; errorCode: "possible-unrecorded-allocation" };
 export type LaunchGateV2 =
-	| { version: 2; runId: string; terminalMode: "cmux-pane" | "tmux-pane"; launchPath: string; publishedAt: number }
+	| { version: 2; runId: string; terminalMode: "cmux-pane" | "tmux-pane" | "herdr-core"; launchPath: string; publishedAt: number }
 	| { version: 2; runId: string; terminalMode: "herdr-pane"; protocol: HerdrProtocolVersion; launchPath: string; publishedAt: number };
 export type CompletionErrorCodeV2 = "child-error" | "bridge-error" | "lease-expired" | "surface-closed" | "parent-aborted" | "wrapper-exited" | "pane-missing" | "inspect-exhausted" | "reaper-cleanup-failed";
 export interface CompletionRecordV2 { version: 2; runId: string; status: CompletionStatus; completedAt: number; errorCode?: CompletionErrorCodeV2 }
@@ -1377,6 +1379,10 @@ export function parseLaunchIntentV2(value: unknown, expectedRunId?: string, runD
 	const layoutIntentKeys = [...legacyIntentKeys, "layout", "placement", "container", "control", "windowLabel", "tabLabel"];
 	const executionPaths = [value.runtimePath, value.runtimeInterpreterPath, value.backendPath, value.brokerEntrypoint];
 	if (typeof value.brokerNonce !== "string" || !/^[A-Za-z0-9_-]{32,256}$/.test(value.brokerNonce) || !executionPaths.every((field) => typeof field === "string" && field.length > 0 && path.isAbsolute(field))) return null;
+	if (value.terminalMode === "herdr-core") {
+		return typeof value.workingDirectory === "string" && isHerdrCoreSource(value.source)
+			&& hasOnlyOptionalKeys(value, legacyIntentKeys.filter((key) => key !== "parentRunId"), ["parentRunId"]) ? value as LaunchIntentV2 : null;
+	}
 	const sourceIsValid = value.terminalMode === "cmux-pane" ? isCmuxSource(value.source)
 		: value.terminalMode === "tmux-pane" ? isTmuxSource(value.source)
 			: value.terminalMode === "herdr-pane" && isHerdrSource(value.source);
@@ -1411,6 +1417,9 @@ export function parseAllocationRecordV2(value: unknown, expectedRunId?: string):
 	if (!isRecord(value) || !validRun(value, expectedRunId) || !positive(value.allocatedAt) || !isRecord(value.target)) return null;
 	const legacyAllocationKeys = ["version", "runId", "terminalMode", "target", "allocatedAt"];
 	const layoutAllocationKeys = [...legacyAllocationKeys, "layout", "placement", "container", "control"];
+	if (value.terminalMode === "herdr-core") {
+		return exactKeys(value, legacyAllocationKeys) && isHerdrCoreTarget(value.target) ? value as AllocationRecordV2 : null;
+	}
 	const targetIsValid = value.terminalMode === "cmux-pane"
 		? exactKeys(value.target, ["workspaceId", "surfaceId", "paneId"]) && [value.target.workspaceId, value.target.surfaceId, value.target.paneId].every((id) => typeof id === "string" && CMUX_UUID_RE.test(id))
 		: value.terminalMode === "tmux-pane" ? hasOnlyOptionalKeys(value.target, ["serverPid", "paneId", "panePid"], ["socketPath", "generation"])
@@ -1442,7 +1451,7 @@ export function parseDecisionV2(value: unknown, expectedRunId?: string, runDir?:
 	return null;
 }
 export function parseCommittedLaunchRecordV2(value: unknown, expectedRunId?: string, runDir?: string): CommittedLaunchRecordV2 | null {
-	if (!isRecord(value) || !validRun(value, expectedRunId) || !exactKeys(value, ["version", "runId", "terminalMode", "allocationPath", "childSessionFile", "committedAt", "ownership"]) || (value.terminalMode !== "cmux-pane" && value.terminalMode !== "tmux-pane" && value.terminalMode !== "herdr-pane") || value.ownership !== "parent-owned" || !positive(value.committedAt) || typeof value.allocationPath !== "string" || typeof value.childSessionFile !== "string" || !path.isAbsolute(value.childSessionFile)) return null;
+	if (!isRecord(value) || !validRun(value, expectedRunId) || !exactKeys(value, ["version", "runId", "terminalMode", "allocationPath", "childSessionFile", "committedAt", "ownership"]) || (value.terminalMode !== "cmux-pane" && value.terminalMode !== "tmux-pane" && value.terminalMode !== "herdr-pane" && value.terminalMode !== "herdr-core") || value.ownership !== "parent-owned" || !positive(value.committedAt) || typeof value.allocationPath !== "string" || typeof value.childSessionFile !== "string" || !path.isAbsolute(value.childSessionFile)) return null;
 	if (runDir && (!containedPath(value.allocationPath, runDir, "allocation.json") || !containedPath(value.childSessionFile, runDir, "child-session.jsonl"))) return null;
 	return value as unknown as CommittedLaunchRecordV2;
 }
@@ -1467,7 +1476,7 @@ export function parseLaunchDeliveryUnknownV2(value: unknown, expectedRunId?: str
 export function parseLaunchGateV2(value: unknown, expectedRunId?: string, runDir?: string): LaunchGateV2 | null {
 	if (!isRecord(value) || !validRun(value, expectedRunId) || !positive(value.publishedAt) || typeof value.launchPath !== "string" || (runDir && !containedPath(value.launchPath, runDir, "launch.json"))) return null;
 	if (value.terminalMode === "herdr-pane" && exactKeys(value, ["version", "runId", "terminalMode", "protocol", "launchPath", "publishedAt"]) && isHerdrProtocol(value.protocol)) return value as LaunchGateV2;
-	if ((value.terminalMode === "cmux-pane" || value.terminalMode === "tmux-pane") && exactKeys(value, ["version", "runId", "terminalMode", "launchPath", "publishedAt"])) return value as LaunchGateV2;
+	if ((value.terminalMode === "cmux-pane" || value.terminalMode === "tmux-pane" || value.terminalMode === "herdr-core") && exactKeys(value, ["version", "runId", "terminalMode", "launchPath", "publishedAt"])) return value as LaunchGateV2;
 	return null;
 }
 export function parseBrokerStatusV2(value: unknown, expectedRunId?: string): BrokerStatusV2 | null {
@@ -1538,6 +1547,7 @@ export function hasAllocationIntentSourceBinding(
 	allocation: AllocationRecordV2 | null,
 ): boolean {
 	if (!intent || !allocation || intent.terminalMode !== allocation.terminalMode) return false;
+	if (intent.terminalMode === "herdr-core" && allocation.terminalMode === "herdr-core") return bindsHerdrCoreAllocation(intent.source, allocation.target);
 	const layoutIntent = isLayoutIntentV2(intent);
 	const layoutAllocation = isLayoutAllocationV2(allocation);
 	// Layout-aware records are a separate exact branch: never bind one of them

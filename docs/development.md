@@ -166,7 +166,7 @@ Bun의 native Unix `server.close()`는 close 직전에 path를 다른 file로 �
 
 ### Generic presence producer 집중 검증
 
-root-only producer는 shared [`@pi/presence` protocol (v2-20261013-1)](https://github.com/spi-ca/pi-presence/tree/v2-20261013-1)의 `subagent` projection만 생산한다. shared protocol grammar는 dependency 문서를 따르며, 이 repository의 aggregate, terminal dedupe, privacy와 consumer-transport isolation은 focused test로 확인한다. 새 session은 dashboard/presence observer를 등록하기 전에 process-local scheduler를 reset하므로, 즉시 전달되는 scheduler 구독이 이전 session의 queued/running 상태를 새 presence로 투영하지 않는다.
+root-only producer는 shared [`@pi/presence` protocol (v2-20261223-1)](https://github.com/spi-ca/pi-presence/tree/v2-20261223-1)의 `subagent` projection만 생산한다. shared protocol grammar는 dependency 문서를 따르며, 이 repository의 aggregate, terminal dedupe, privacy와 consumer-transport isolation은 focused test로 확인한다. 새 session은 dashboard/presence observer를 등록하기 전에 process-local scheduler를 reset하므로, 즉시 전달되는 scheduler 구독이 이전 session의 queued/running 상태를 새 presence로 투영하지 않는다.
 
 ```bash
 bun test --isolate test/integration/pi-presence-producer.test.ts test/entrypoint/index.test.ts
@@ -285,11 +285,11 @@ done
 ```text
 index.ts                    — Pi 패키지 manifest가 참조하는 확장 진입점
 src/core/                   — 에이전트 발견, 신뢰/경로 검사, 스키마, 체인 헬퍼, 이벤트 파싱, 공통 타입
-src/runtime/                — 자식 runner, process-local scheduler와 durable tree permit/source ownership, cmux/tmux/Herdr adapter, one-shot `pane-launch-broker.mjs`, 공통 interactive-pane backend, child bridge, lifecycle/broker protocol, session tail, inline 경로
+src/runtime/                — 자식 runner, process-local scheduler와 durable tree permit/source ownership, cmux/tmux/Herdr/Herdr Core adapter, one-shot `pane-launch-broker.mjs`, 공통 interactive-pane backend, child bridge, lifecycle/broker protocol, session tail, inline 경로
 src/integration/            — `pi-cmux` 연동과 shared V2 root-only presence producer
 src/ui/                     — subagent 도구 호출·결과와 부모 보고 custom message의 TUI 렌더링
 test/core/                  — 발견, 신뢰, 메타데이터, 체인 동작, 공통 타입 단위 테스트
-test/runtime/               — runner, cmux/tmux/Herdr backend/bridge/protocol/reaper, 인증 전파, CLI 파싱 테스트
+test/runtime/               — runner, cmux/tmux/Herdr/Herdr Core backend/bridge/protocol/reaper, 인증 전파, CLI 파싱 테스트
 test/integration/           — presence producer, fake-adapter e2e 같은 통합 테스트
 test/ui/                    — src/ui/ TUI 렌더링 테스트
 test/entrypoint/            — 공개 확장/도구 진입점 계약 테스트
@@ -334,7 +334,11 @@ docs/guidelines/            — 문서와 에이전트 지침 작성 가이드
 
 Herdr `v0.9.5`의 bundled API schema는 설치된 `v0.9.3`·`v0.9.4`와 전체가 동일하며 protocol은 **22**입니다. 각 바이너리의 `herdr api schema --json | jq -S . | sha256sum` 결과는 `9e2af207e9aa8183d4aeca5fde9cc48e7909bb40cdbd7cf21608a6d3ea78075b`입니다. 이 비교는 기존 protocol 19/20/22 허용 목록이나 호출 계약을 바꾸지 않습니다. schema 일치는 실제 `v0.9.5` 서버에서의 allocation·focus·cancel·metadata 동작 통과를 의미하지 않으며, 기존 protocol-19 smoke의 증거 범위도 넓히지 않습니다. 설치 바이너리의 `herdr --version`과 실행 서버의 `herdr status server`는 별도로 확인하고, 사용자 승인 없이 서버 재시작·handoff를 실행하지 않습니다.
 
-Herdr 테스트에는 fake owner-only Unix socket을 사용하며 live mutating Herdr acceptance test는 실행하지 않습니다. 집중 검증 근거는 `bun test test/runtime/herdr.test.ts test/runtime/pane-launch-broker.test.ts test/runtime/interactive-reaper.test.ts test/runtime/runner-interactive.test.ts test/runtime/run-protocol.test.ts`입니다. protocol 19/20/22 workspace-scoped `layout.apply` 한 번(`tab_id` 없음, `focus: false`, root direct wrapper argv), strict `layout_apply.layout.root` 뒤의 `pane.get` terminal binding, `agent.get`/bounded `agent.wait`/single `agent.focus`, `pane.report_metadata`, 조용한 gate rejection, auto에서 `pane.send_text`와 parent mutation을 사용하지 않는 동작을 다룹니다. terminal `present|absent|unknown`, socket 교체와 legacy record fail-closed도 검증합니다. 현재 smoke는 non-mutating protocol-19 `agent.get`/`agent.wait`뿐이며 live focus 또는 metadata mutation을 주장하지 않습니다.
+기존 Herdr (`herdr-pane`) 테스트에는 fake owner-only Unix socket을 사용하며 live mutating Herdr acceptance test는 실행하지 않습니다. 집중 검증 근거는 `bun test test/runtime/herdr.test.ts test/runtime/pane-launch-broker.test.ts test/runtime/interactive-reaper.test.ts test/runtime/runner-interactive.test.ts test/runtime/run-protocol.test.ts`입니다. protocol 19/20/22 workspace-scoped `layout.apply` 한 번(`tab_id` 없음, `focus: false`, root direct wrapper argv), strict `layout_apply.layout.root` 뒤의 `pane.get` terminal binding, `agent.get`/bounded `agent.wait`/single `agent.focus`, `pane.report_metadata`, 조용한 gate rejection, auto에서 `pane.send_text`와 parent mutation을 사용하지 않는 동작을 다룹니다. terminal `present|absent|unknown`, socket 교체와 legacy record fail-closed도 검증합니다. 현재 smoke는 non-mutating protocol-19 `agent.get`/`agent.wait`뿐이며 live focus 또는 metadata mutation을 주장하지 않습니다.
+
+### Herdr Core 테스트 경계
+
+[Herdr Core](./configuration.md#herdr-core)의 집중 검증: `bun test test/runtime/herdr-core.test.ts`. owner-only 가짜 Core socket과 실제 staged broker 프로세스로 관리 identity, 정확한 parent/child, gate, startup 환경 제거, ID처럼 보이는 alias 거부, PID/start 기반 정리, allocation 응답 유실 시 recovery를 검증합니다. 실제 Core를 확인할 때는 별도 임시 `HOME`/`XDG_*`/`HC_SOCKET`으로 서버를 격리하고, 기존 Core 소켓·프런트엔드·provider는 사용하지 않습니다.
 
 ## 자동 CI 호환성 매트릭스
 

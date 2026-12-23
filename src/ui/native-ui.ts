@@ -34,11 +34,28 @@ export function oneLine(text: string, columns = 100): string {
 
 /** A compact logical row is also one visual row, including at narrow widths. */
 export class CompactText extends Text {
+  private rowCache?: { width: number; lines: string[] };
+
   constructor(private rows: string) { super(rows, 0, 0); }
-  override setText(text: string): void { this.rows = text; super.setText(text); }
-  override render(width: number): string[] {
-    if (width < 1) return [];
-    return this.rows.split("\n").map(row => truncateUiRow(row, width));
+  override setText(text: string): void {
+    if (this.rows !== text) this.rowCache = undefined;
+    this.rows = text;
+    super.setText(text);
+  }
+  override invalidate(): void {
+    this.rowCache = undefined;
+    super.invalidate();
+  }
+  override render(width: number, previous?: CompactText): string[] {
+    if (this.rowCache?.width === width) return this.rowCache.lines;
+    // Match the full styled source, not just visible text: ANSI is part of the output.
+    if (previous?.rows === this.rows && previous.rowCache?.width === width) {
+      this.rowCache = previous.rowCache;
+      return this.rowCache.lines;
+    }
+    const lines = width < 1 ? [] : this.rows.split("\n").map(row => truncateUiRow(row, width));
+    this.rowCache = { width, lines };
+    return lines;
   }
 }
 
@@ -66,9 +83,26 @@ export function expansionState(store: Record<string, unknown> | undefined, globa
 
 /** No shell/padding/background; every visible row owns local click expansion. */
 export class HeaderExpander implements Component {
+  private compact?: CompactText;
+
   constructor(private state: ExpansionState, private build: (expanded: boolean) => Component, private redraw?: () => void) {}
-  render(width: number): ReturnType<Component["render"]> { return this.build(this.state.expanded).render(width); }
-  invalidate(): void { /* build uses the current host theme on each render */ }
+  render(width: number): ReturnType<Component["render"]> {
+    const expanded = this.state.expanded;
+    // Builders may read live inputs (including the theme and elapsed time).
+    // Rebuild as before and reuse only identical compact row layout.
+    const component = this.build(expanded);
+    if (expanded || !(component instanceof CompactText)) {
+      this.compact = undefined;
+      return component.render(width);
+    }
+    const lines = component.render(width, this.compact);
+    this.compact = component;
+    return lines;
+  }
+  invalidate(): void {
+    this.compact?.invalidate();
+    this.compact = undefined;
+  }
   handleMouse(event: { type?: unknown; button?: unknown; clickCount?: number; y?: unknown }): { handled: true } | undefined {
     // Do not clear word/line selection with a handled no-op. Native tool shells
     // may still handle declined clicks via their own expansion fallback.

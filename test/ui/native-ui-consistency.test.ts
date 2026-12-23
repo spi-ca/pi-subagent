@@ -1,13 +1,13 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { ToolExecutionComponent } from "../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/tool-execution.js";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { initTheme, theme as activeTheme, Theme, getResolvedThemeColors, setThemeInstance } from "../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { emptyUsage, type SingleResult, type SubagentDetails } from "../../src/core/types";
 import { ensureInlinePresentation } from "../../src/core/runner-events";
 import { formatParentReport } from "../../src/runtime/parent-report";
 import { renderCall, renderResult } from "../../src/ui/render";
-import { COMPACT_ITEM_LIMIT, COMPACT_ROW_LIMIT, CompactText, oneLine, expansionState, durationText, stateText } from "../../src/ui/native-ui";
+import { COMPACT_ITEM_LIMIT, COMPACT_ROW_LIMIT, CompactText, HeaderExpander, oneLine, expansionState, durationText, stateText } from "../../src/ui/native-ui";
 import { InlinePresentationRegistry } from "../../src/ui/inline-presentation";
 import { InlinePresentationWidget } from "../../src/ui/inline-presentation-widget";
 import { createParentReportRenderer } from "../../src/ui/parent-report-render";
@@ -219,6 +219,80 @@ test("final CompactText closes only local styles, including OSC8", () => {
   assert.ok(row.includes("\x1b[0m"));
   assert.equal(ansiCells(row).find(cell => cell.text === "p")!.fg, "default");
   assert.equal(ansiCells(row).find(cell => cell.text === "…")!.fg, "default");
+});
+
+test("CompactText reuses unchanged rows only at the current width and clears them on invalidation", () => {
+  const source = "한글👩‍💻é preview\nsecond row";
+  const component = new CompactText(source);
+  const wide = component.render(40);
+  component.setText(source);
+  assert.strictEqual(component.render(40), wide);
+  assert.deepEqual(wide, source.split("\n"));
+
+  const narrow = component.render(4);
+  assert.notDeepEqual(narrow, wide);
+  assert.ok(narrow.every(row => visibleWidth(row) <= 4));
+  assert.strictEqual(component.render(4), narrow);
+  assert.deepEqual(component.render(0), []);
+  assert.deepEqual(component.render(40), wide);
+
+  component.setText("changed");
+  const updated = component.render(40);
+  assert.deepEqual(updated, ["changed"]);
+  component.invalidate();
+  const invalidated = component.render(40);
+  assert.notStrictEqual(invalidated, updated);
+  assert.deepEqual(invalidated, updated);
+});
+
+test("HeaderExpander reuses compact rows without caching live inputs or expansion", () => {
+  const store = {};
+  const state = expansionState(store, false);
+  let source = "한글👩‍💻é compact preview";
+  let redraws = 0;
+  const card = new HeaderExpander(state, open => {
+    const heading = activeTheme.fg("toolTitle", source);
+    return open ? new Text(`${heading}\nexpanded tail`, 0, 0) : new CompactText(heading);
+  }, () => { redraws++; });
+  const container = new Container();
+  container.addChild(card);
+
+  initTheme("dark", false);
+  try {
+    const wide = card.render(40);
+    assert.deepEqual(wide, [activeTheme.fg("toolTitle", source)]);
+    assert.strictEqual(card.render(40), wide);
+    const narrow = card.render(4);
+    assert.notDeepEqual(narrow, wide);
+    assert.ok(narrow.every(row => visibleWidth(row) <= 4));
+    assert.strictEqual(card.render(4), narrow);
+    assert.deepEqual(card.render(40), wide);
+
+    source = "fresh preview";
+    const updated = card.render(40);
+    assert.deepEqual(updated, [activeTheme.fg("toolTitle", source)]);
+    assert.notDeepEqual(updated, wide);
+
+    initTheme("light", false);
+    const light = card.render(40);
+    assert.deepEqual(light, [activeTheme.fg("toolTitle", source)]);
+    assert.notDeepEqual(light, updated, "new theme ANSI reaches the card even before invalidation");
+    container.invalidate();
+    const invalidated = card.render(40);
+    assert.notStrictEqual(invalidated, light);
+    assert.deepEqual(invalidated, light);
+    assert.strictEqual(card.render(40), invalidated);
+
+    assert.deepEqual(card.handleMouse({ type: "click", button: "left" }), { handled: true });
+    assert.equal(redraws, 1);
+    assert.match(text(container, 40), /expanded tail/);
+    expansionState(store, true);
+    expansionState(store, false);
+    const collapsed = card.render(40);
+    assert.notStrictEqual(collapsed, invalidated);
+    assert.deepEqual(collapsed, light);
+    assert.strictEqual(card.render(40), collapsed);
+  } finally { initTheme("dark", false); }
 });
 
 test("shared lifecycle vocabulary and human durations distinguish cancellation and acceptance", () => {

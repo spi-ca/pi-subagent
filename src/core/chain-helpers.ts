@@ -1,5 +1,4 @@
-import { formatBoundedForegroundRecordEnvelope, formatBoundedForegroundRecords } from "./foreground-output.js";
-import { getResultSummaryText } from "./runner-events.js";
+import { formatBoundedForegroundRecordEnvelope, formatBoundedForegroundRecords, resultSummary } from "./foreground-output.js";
 import { isResultError, type SingleResult } from "./types.js";
 
 export type StepConditionName = "always" | "on_success" | "on_error" | "on_completed_with_errors";
@@ -112,7 +111,7 @@ function chainStageRecords(stages: ChainStageRecord[]): Array<{ identifier: stri
       ? `skipped: ${stage.reason ?? "condition not met"}`
       : `${stage.type}, ${stage.status}:\n${stage.results.length > 0
         ? stage.results.map((result) =>
-          `#### [${result.agent}] ${isResultError(result) ? "failed" : "completed"}\n${getResultSummaryText(result)}`,
+          `#### [${result.agent}] ${isResultError(result) ? "failed" : "completed"}\n${resultSummary(result)}`,
         ).join("\n\n")
         : stage.reason ?? "(no output)"}`,
   }));

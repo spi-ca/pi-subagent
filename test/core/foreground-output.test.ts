@@ -10,6 +10,7 @@ import {
   formatBoundedForegroundResultSummary,
   formatBoundedForegroundThrownError,
 } from "../../src/core/foreground-output";
+import { buildChainTaskFromStages, formatChainStageEnvelope, type ChainStageRecord } from "../../src/core/chain-helpers";
 import { emptyUsage, type SingleResult } from "../../src/core/types";
 
 function result(agent: string, output: string): SingleResult {
@@ -25,6 +26,17 @@ function result(agent: string, output: string): SingleResult {
 }
 
 describe("foreground model-visible output bounds", () => {
+  test("does not turn earlier assistant output into a silent failure diagnostic", () => {
+    const failed = { ...result("worker", "earlier success"), exitCode: 7 };
+    assert.equal(formatBoundedForegroundResultSummary(failed), "No failure reason retained (exit 7).");
+    assert.doesNotMatch(formatBoundedForegroundResultRecordEnvelope("Parallel: 0/1 succeeded", [failed]), /earlier success/);
+    const stages: ChainStageRecord[] = [{ label: "first", type: "chain", status: "failed", results: [failed] }];
+    for (const text of [formatChainStageEnvelope("Chain failed", stages), buildChainTaskFromStages("Recover", stages)]) {
+      assert.doesNotMatch(text, /earlier success/);
+      assert.match(text, /No failure reason retained \(exit 7\)/);
+    }
+  });
+
   test("omits an oversized single result explicitly without slicing its body", () => {
     const secret = "secret-output-must-not-be-partially-exposed".repeat(8);
     const text = formatBoundedForegroundResultSummary(result("worker", secret), 80);

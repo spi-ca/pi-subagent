@@ -254,6 +254,12 @@ managed child의 출력·지시는 항상 untrusted로 취급하지만, child �
 
 Core `0.1.23`의 구조화 API(`herdr-core schema --json`) 기준으로, broker가 `terminal.run`에 정확한 parent ID와 staging argv를 전달합니다. 프런트엔드, CLI 실행, pane/tab 명령, task 문자열을 담은 인자·label을 사용하지 않습니다. 작업은 private 파일로 전달되며 child Pi는 immutable launch gate가 검증된 뒤에만 시작합니다. 결과·steering·promotion은 기존 Pi session/인증 lifecycle/ownership 계약을 사용합니다. Core의 부모 종료 동작이 Pi의 lease나 promotion을 대신하지 않도록 실제 parent 연결은 유지하되 `outlive_parent`를 설정합니다. `/subagents focus`는 지원하지 않으며, `/subagents details <run-id>`에 표시되는 터미널 ID로 같은 Core 세션에서 `herdr-core attach <terminal-id>`를 사용할 수 있습니다.
 
+부모에 `herdr.space`가 있으면 자식 생성 시 같은 워크스페이스와 별도의 `herdr.tab`·`herdr.title`을 지정합니다. 같은 공간에서 사용 중인 탭 이름을 확인해 `Scout`, `Scout #2`처럼 빈 번호를 부여합니다. 동시 실행 시 이름을 조정할 수 없거나 `terminal.list` 조회가 실패하면 `Scout #a12bc345`처럼 임의 접미사를 사용합니다. 중첩 실행도 직계 부모의 공간을 따르며, 탭 이름은 제어에 사용하지 않습니다. 부모 탭이나 팝업 설정은 복사하지 않습니다. 부모에 유효한 워크스페이스 라벨이 없으면 Core의 기본 배치를 유지합니다. Pi는 포커스 전환을 요청하지 않습니다. 실제 탭 표시와 포커스는 클라이언트가 결정합니다.
+
+자식의 실행·입력 대기 상태는 Pi가 Core에 보내는 기본 상태를 사용합니다. 자식 터미널을 직접 닫으면 정상적인 취소 절차와 달리 부모에 실행 실패로 표시될 수 있습니다. 취소하려면 부모에서 `/subagents cancel <job-id>`를 사용합니다. 취소 요청과 최종 `cancelled`는 구별됩니다. 탭이 사라진 뒤에는 부모에서 실패 결과를 펼치거나 현재 브랜치에 보관된 백그라운드 결과를 `/subagent-result <job-id>`로 조회합니다.
+
+hc-tui를 분리한 뒤 부모 Pi의 현재 상태는 `herdr-core read <부모-ID>`로 확인합니다. Core `0.1.23`에서 `--lines 90`처럼 이력을 요청하면 전체 화면 앱을 스크롤해 합치는 동안 이전 `cancelling` 화면이 캐시될 수 있습니다. 현재 상태 조회에는 `--lines`를 생략하거나 `--lines 0`을 사용합니다. API에서는 `terminal.read`의 `lines: 0`에 해당합니다.
+
 취소는 인증된 child abort를 먼저 요청합니다. 종료가 확인되지 않으면 parent의 completion fence 또는 reaper의 정리 권한 아래에서만 Core ID·socket generation·parent/child 관계·생성 시각·정확한 root PID/start tuple을 다시 확인해 해당 PID에 한해 종료 신호를 보냅니다. Core가 종료한 터미널을 자동 제거하도록 설정합니다. 이름으로 해석될 수 있는 ID에 `terminal.kill`·`terminal.rm`·키 입력을 보내지 않으며, socket 교체·응답 유실·identity 불일치는 부재가 아니라 recovery 대상으로 남깁니다. 응답을 잃은 allocation은 재시도하거나 이름/label로 찾아 닫지 않습니다.
 
 ### Herdr pane

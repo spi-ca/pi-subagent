@@ -26,13 +26,13 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const runtime = fs.realpathSync(process.execPath);
 const broker = path.resolve("src/runtime/pane-launch-broker.mjs");
 
-async function fakeCore() {
+async function fakeCore(labels: Record<string, string> = {}) {
 	const root = fs.realpathSync(await fs.promises.mkdtemp(path.join(os.tmpdir(), "psc-")));
 	const socketPath = path.join(root, "hc.sock");
 	const env = { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath };
 	let coreId = CORE_ID;
 	let sourcePid = process.pid;
-	let resultMode: "normal" | "lose-run" | "alias-get" = "normal";
+	let resultMode: "normal" | "lose-run" | "alias-get" | "hold-list" = "normal";
 	let target: Record<string, unknown> | null = null;
 	let staged: ChildProcess | null = null;
 	const requests: Array<{ method: string; params: Record<string, any> }> = [];
@@ -52,9 +52,15 @@ async function fakeCore() {
 			assert.equal(jsonrpc, "2.0");
 			requests.push({ method, params });
 			const reply = (result: unknown) => socket.write(JSON.stringify({ jsonrpc, id, result }) + "\n");
-			if (method === "hello") return reply({ generation: 1, framed: false, core: { id: coreId }, methods: ["terminal.get", "terminal.run"] });
+			if (method === "hello") return reply({ generation: 1, framed: false, core: { id: coreId }, methods: ["terminal.get", "terminal.run", "terminal.list"] });
+			if (method === "terminal.list") {
+				if (resultMode === "hold-list") return;
+				if (resultMode === "lose-run") return socket.end();
+				assert.deepEqual(params, { labels: { "herdr.space": "workspace" } });
+				return reply({ terminals: [{ labels }, { labels: { "herdr.tab": "Scout" } }] });
+			}
 			if (method === "terminal.get") {
-				if (params.terminal === "t1") return reply({ address: "t1", pid: sourcePid, state: "live", created_ms: 10 });
+				if (params.terminal === "t1") return reply({ address: "t1", pid: sourcePid, state: "live", created_ms: 10, labels });
 				if (params.terminal === "t2" && resultMode === "alias-get") return reply({ address: "t3", pid: process.pid, state: "live", created_ms: 10 });
 				if (params.terminal === "t2" && target) return reply(target);
 				return socket.write(JSON.stringify({ jsonrpc, id, error: { code: -32000, message: "not found", data: { kind: "not_found" } } }) + "\n");
@@ -97,12 +103,13 @@ async function eventually(check: () => unknown | Promise<unknown>) {
 	assert.fail("condition not reached");
 }
 
-async function stage(core: Awaited<ReturnType<typeof fakeCore>>, runId: string) {
+async function stage(core: Awaited<ReturnType<typeof fakeCore>>, runId: string, interruptList = false) {
 	const paths = await prepareRunArtifactPaths({ rootDir: path.join(core.root, "runs"), runId });
 	const source = await resolveHerdrCoreSource(core.env);
 	assert.ok(source);
 	const intent = {
 		version: 2, runId, terminalMode: "herdr-core", parentSessionId: "session", parentPid: process.pid,
+		tabLabel: `pi-subagent:${runId}:scout`,
 		parentStartedAt: getCurrentProcessStartedAt(), workingDirectory: core.root, source,
 		childSessionFile: paths.childSessionPath, createdAt: 1, brokerNonce: "a".repeat(43),
 		runtimePath: runtime, runtimeInterpreterPath: runtime, backendPath: runtime, brokerEntrypoint: broker,
@@ -120,8 +127,14 @@ async function stage(core: Awaited<ReturnType<typeof fakeCore>>, runId: string) 
 	}) + "exec /bin/sleep 20\n");
 	const args = [broker, "--run-dir", paths.runDir, "--nonce", intent.brokerNonce, "--runtime", runtime, "--runtime-interpreter", runtime, "--backend", runtime];
 	const child = spawn(runtime, args, { cwd: "/", stdio: "ignore", env: { ...process.env, ...parentEnv, TZ: "Pacific/Honolulu" } });
-	const code = await new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
-	assert.equal(code, 0);
+	const exited = new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
+	if (interruptList) {
+		try { await eventually(() => core.requests.some(({ method }) => method === "terminal.list")); }
+		finally { child.kill("SIGKILL"); }
+	}
+	const code = await exited;
+	if (interruptList) assert.equal(child.signalCode, "SIGKILL");
+	else assert.equal(code, 0);
 	return { launched, paths, intent, parseIntent: () => parseLaunchIntentV2(intent, runId, paths.runDir),
 		gate: async () => {
 			const gate = { version: 2, runId, terminalMode: "herdr-core", launchPath: paths.launchPath, publishedAt: 1 };
@@ -162,7 +175,7 @@ test("Core auto-selection proves the local caller, honors overrides, and never s
 
 test("Core broker gates direct argv behind exact durable allocation and only closes the bound root", async () => {
 	if (!supported) return;
-	const core = await fakeCore();
+	const core = await fakeCore({ "herdr.space": "workspace", "herdr.tab": "main", "hc-tui.popup": "1", private: "secret" });
 	try {
 		if (linux) await fs.promises.chmod(core.env.HC_TERMINAL_SOCKET, 0o750);
 		const run = await stage(core, "core-child");
@@ -183,7 +196,13 @@ test("Core broker gates direct argv behind exact durable allocation and only clo
 		assert.equal(request.params.rm, true);
 		assert.equal(request.params.outlive_parent, true);
 		assert.equal(Object.hasOwn(request.params.env, "HC_SCOPE"), false);
-		for (const key of ["line", "labels", "on", "name"]) assert.equal(Object.hasOwn(request.params, key), false);
+		const tab = request.params.labels["herdr.tab"];
+		assert.equal(tab, "Scout #2");
+		assert.deepEqual(request.params.labels, { "herdr.space": "workspace", "herdr.tab": tab, "herdr.title": tab });
+		const { tabLabel, ...oldIntent } = run.intent;
+		assert.ok(parseLaunchIntentV2(oldIntent, "core-child", paths.runDir));
+		assert.equal(parseLaunchIntentV2({ ...oldIntent, tabLabel: tabLabel + "\n" }, "core-child", paths.runDir), null);
+		for (const key of ["line", "on", "name"]) assert.equal(Object.hasOwn(request.params, key), false);
 		assert.equal(fs.existsSync(run.launched), false);
 		const aborted = new AbortController();
 		aborted.abort();
@@ -214,12 +233,29 @@ test("Core broker gates direct argv behind exact durable allocation and only clo
 	} finally { await core.dispose(); }
 });
 
+test("an interrupted Linux broker releases its tab reservation", async () => {
+	if (!linux) return;
+	const core = await fakeCore({ "herdr.space": "workspace" });
+	try {
+		core.setMode("hold-list");
+		await stage(core, "core-interrupted", true);
+		core.setMode("normal");
+		await stage(core, "core-next");
+		const runs = core.requests.filter(({ method }) => method === "terminal.run");
+		assert.equal(runs.length, 1);
+		assert.equal(runs[0]?.params.labels["herdr.tab"], "Scout #2");
+	} finally { await core.dispose(); }
+});
+
 test("lost Core allocation response is retained, not replayed or reported as absence", async () => {
 	if (!linux) return;
-	const core = await fakeCore();
+	const core = await fakeCore({ "herdr.space": "workspace" });
 	try {
 		core.setMode("lose-run");
 		const run = await stage(core, "core-uncertain");
+		const request = core.requests.find(({ method }) => method === "terminal.run");
+		assert.match(request?.params.labels["herdr.tab"], /^Scout #[a-f0-9]{8}$/);
+		assert.equal(fs.readdirSync(core.root).some((name) => name.startsWith(".pi-tab-")), false);
 		assert.equal(await readBrokerJson(run.paths.allocationPath), null);
 		assert.equal(await readBrokerJson(run.paths.launchPath), null);
 		assert.equal((await readBrokerJson(run.paths.residualRiskPath) as { reason?: string })?.reason, "possible-unrecorded-allocation");
@@ -345,6 +381,7 @@ for (const action of ["abort", "shutdown", "after resume"] as const) {
 			await eventually(() => classifyParentProcessIdentity(binding!.pid, binding!.startedAt) === "dead");
 			const [request] = core.requests.filter(({ method }) => method === "terminal.run");
 			assert.ok(request, "owner still cleans up its committed wrapper");
+			assert.equal(request.params.labels, undefined, "do not invent a workspace for an unlabelled parent");
 		}, false);
 	});
 }

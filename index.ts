@@ -2028,8 +2028,15 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
                 // Public accounting remains finalized here. Presence is a
                 // content-free V2 observer projection and receives no usage.
                 void finalizedUsage;
-                if (finalizedJob.status === "cancelled") uxRegistry.cancelled(finalizedJob.id, uxGeneration);
-                else if (finalizedJob.status === "completed") uxRegistry.complete(finalizedJob.id, uxGeneration);
+                if (finalizedJob.status === "cancelled") {
+                  uxRegistry.cancelled(finalizedJob.id, uxGeneration);
+                  // The cancel tool card is a request ACK, not a live status.
+                  // Confirm settlement in the TUI independently of the steer card.
+                  if (ctx.hasUI && ctx.mode === "tui") {
+                    try { ctx.ui.notify(`Background subagent job ${finalizedJob.id} · ${formatSubagentUxStatus("cancelled")}`, "info"); }
+                    catch { /* TUI feedback must not prevent result delivery. */ }
+                  }
+                } else if (finalizedJob.status === "completed") uxRegistry.complete(finalizedJob.id, uxGeneration);
                 else uxRegistry.fail(finalizedJob.id, uxGeneration);
               },
             );

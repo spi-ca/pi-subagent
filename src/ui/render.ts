@@ -10,6 +10,7 @@ import { getStageLabel } from "../core/chain-helpers.js";
 import { parseBackgroundJobActionDetails, type BackgroundJobDetailSummary } from "../core/background-job-details.js";
 import { COMPACT_ITEM_LIMIT, CompactText, LimitedText, HeaderExpander, expansionState, durationText, oneLine, safeUiText, stateText, STATE_STYLE } from "./native-ui.js";
 import { expandHintSuffix, type ExpandKeybindings } from "./expand-hint.js";
+import { failureSummary, isChildExecutionError } from "./failure-summary.js";
 import { InlineResultCard } from "./inline-result-card.js";
 import { INLINE_PRESENTATION_MAX_CARDS, inlineStateCounts, resultDisplayStatus, type InlinePresentationRegistry } from "./inline-presentation.js";
 import {
@@ -137,11 +138,27 @@ function formatResultLabel(r: SingleResult): string {
 }
 
 function compactResultPreview(r: SingleResult): string {
-	if (isResultError(r)) return r.errorMessage || getResultSummaryText(r);
+	if (isResultError(r)) {
+		if (r.stopReason === "aborted") return r.errorMessage || getResultSummaryText(r);
+		return childFailureSummary(r);
+	}
 	const output = getAuthoritativeCompletedAssistantText(r.messages);
 	if (output) return output;
 	const activity = getDisplayItems(r.messages).filter(item => item.type === "toolCall").at(-1);
 	return activity?.type === "toolCall" ? `Activity: ${activity.name}` : "(no completed assistant response)";
+}
+
+function childFailureSummary(r: SingleResult): string {
+	return failureSummary(r.errorMessage ?? "") ?? failureSummary(r.stderr) ?? `No failure reason retained (exit ${r.exitCode}).`;
+}
+
+function appendChildFailure(container: Container, r: SingleResult, theme: { fg: ThemeFg }): void {
+	const error = r.errorMessage?.trim();
+	const diagnostics = r.stderr.trim();
+	// Use the existing result only; never open or infer a filesystem log from child text.
+	const retainedRows = (label: string, text: string) => `${label}: ${safeUiText(text.slice(0, 4096))}${text.length > 4096 ? "\n[display clipped]" : ""}`;
+	if (error || !diagnostics) container.addChild(new LimitedText(theme.fg("error", retainedRows("Error", error || childFailureSummary(r)))));
+	if (diagnostics && diagnostics !== error) container.addChild(new LimitedText(theme.fg("dim", retainedRows("Diagnostics", diagnostics))));
 }
 
 function formatTaskPreview(task: string, maxLen = 72): string {
@@ -316,17 +333,31 @@ function compactBackgroundJobId(jobId: string, expanded: boolean): string {
 	return expanded ? jobId : `${jobId.slice(0, 12)}…`;
 }
 
+function backgroundJobFailureReason(job: BackgroundJobDetailSummary): string {
+	return failureSummary(job.errorReason ?? "") ?? failureSummary(job.output ?? "") ?? "No failure reason retained.";
+}
+
 function renderBackgroundJobSummary(
 	job: BackgroundJobDetailSummary,
 	expanded: boolean,
 	theme: { fg: ThemeFg; bold: (s: string) => string },
+	bindings?: ExpandKeybindings,
 ): string {
 	const color = STATE_STYLE[job.status].color;
 	let text = theme.fg(color, theme.bold(`job ${compactBackgroundJobId(job.jobId, expanded)} · ${stateText(job.status)}`));
 	text += theme.fg("dim", ` · Job elapsed: ${formatDuration(Math.max(0, (job.completedAt ?? Date.now()) - job.startedAt))}`);
-	if (job.errorReason) text += `\n${theme.fg("error", expanded ? job.errorReason : oneLine(job.errorReason))}`;
-	if (job.output !== undefined) text += `\n${theme.fg("toolOutput", expanded ? job.output : oneLine(job.output))}`;
+	if (job.status === "failed" && !expanded) {
+		text += `\n${theme.fg("error", backgroundJobFailureReason(job))}`;
+	} else {
+		if (job.errorReason) text += `\n${theme.fg("error", expanded ? job.errorReason : oneLine(job.errorReason))}`;
+		if (job.output !== undefined) text += `\n${theme.fg("toolOutput", expanded ? job.output : oneLine(job.output))}`;
+		if (job.status === "failed" && !job.errorReason && !job.output) text += `\n${theme.fg("dim", "No failure details retained.")}`;
+	}
 	if (job.outputClipped) text += `\n${theme.fg("warning", `... (output clipped • /subagent-result ${job.jobId})`)}`;
+	else if (job.status === "failed" && (job.errorReason || job.output)) {
+		const hint = expanded ? `/subagent-result ${job.jobId} (if retained on this branch)` : `Retained failure details${expandHintSuffix(bindings)}`;
+		text += `\n${theme.fg("muted", hint)}`;
+	}
 	if (job.omittedBytes > 0) text += `\n${theme.fg("warning", `... (${job.omittedBytes} B not retained)`)}`;
 	if (job.liveLeaves?.length) {
 		text += `\n${theme.fg("muted", `${job.liveLeaves.filter(leaf => leaf.steerable).length} observed steering target(s); revalidated on send`)}`;
@@ -358,7 +389,14 @@ function renderBackgroundJobAction(
 		const shown = expanded ? jobs : jobs.slice(0, COMPACT_ITEM_LIMIT);
 		const hidden = jobs.length - shown.length;
 		const failed = jobs.filter(job => job.status === "failed").length;
-		const rows = shown.map(job => expanded ? renderBackgroundJobSummary(job, true, theme) : theme.fg(STATE_STYLE[job.status].color, `job ${compactBackgroundJobId(job.jobId, false)} · ${stateText(job.status)}`) + `\n${theme.fg(job.errorReason ? "error" : "toolOutput", oneLine(job.errorReason || job.output || "(no retained output)"))}` + `\n${theme.fg("warning", `${job.outputClipped ? "[display clipped] · " : ""}${job.omittedBytes} B not retained`)}`).join("\n");
+		const rows = shown.map(job => {
+			if (expanded) return renderBackgroundJobSummary(job, true, theme);
+			const title = theme.fg(STATE_STYLE[job.status].color, `job ${compactBackgroundJobId(job.jobId, false)} · ${stateText(job.status)}`);
+			const failed = job.status === "failed";
+			const summary = failed ? backgroundJobFailureReason(job) : oneLine(job.errorReason || job.output || "(no retained output)");
+			const retention = theme.fg("warning", `${job.outputClipped ? "[display clipped] · " : ""}${job.omittedBytes} B not retained`);
+			return `${title}\n${theme.fg(failed || job.errorReason ? "error" : "toolOutput", summary)}\n${retention}`;
+		}).join("\n");
 		const footer = `\n${theme.fg(failed ? "error" : "muted", `${failed} failed${details.omittedJobCount ? " in retained jobs" : ""}${hidden ? ` · ${hidden} jobs omitted` : ""}${expandHintSuffix(bindings)}`)}${omitted}`;
 		return expanded ? new Text(rows + footer, 0, 0) : new CompactText(rows + footer);
 	}
@@ -372,9 +410,10 @@ function renderBackgroundJobAction(
 			+ `\n${theme.fg("muted", "Inbox admission only; not native queue or model application confirmation.")}`);
 	}
 	if (details.event === "cancellation-requested") {
-		return display(theme.fg("warning", theme.bold(`job ${compactBackgroundJobId(job.jobId, expanded)} · – cancelling (requested)`)));
+		return display(theme.fg("warning", theme.bold(`job ${compactBackgroundJobId(job.jobId, expanded)} · – cancellation requested`)));
 	}
-	return expanded ? new Text(renderBackgroundJobSummary(job, true, theme), 0, 0) : new CompactText(renderBackgroundJobSummary(job, false, theme));
+	const summary = renderBackgroundJobSummary(job, expanded, theme, bindings);
+	return expanded ? new Text(summary, 0, 0) : new CompactText(summary);
 }
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
@@ -399,6 +438,8 @@ export interface InlineResultRenderContext extends ExpandKeybindings {
 	/** Host-measured execute() duration; never inferred from a background job. */
 	durationMs?: unknown;
 	isPartial?: boolean;
+	/** Host tool error, including thrown errors with no extension details. */
+	isError?: boolean;
 	/** Applied by Pi's default shell, not by these renderer components. */
 	outputPad?: unknown;
 	state?: Record<string, unknown>;
@@ -454,6 +495,12 @@ function renderResultBody(
 	}
 	if (!details || details.results.length === 0) {
 		const fallback = rawResultFallback(result.content);
+		if (context?.isError === true && !context.isPartial && isChildExecutionError(fallback)) {
+			const heading = theme.fg("error", "Subagent · ✗ failed");
+			if (expanded) return new LimitedText(`${heading}\nRetained error details:\n${fallback}`);
+			const summary = failureSummary(fallback) ?? "No failure reason retained.";
+			return new CompactText(`${heading}\n${theme.fg("error", summary)}\n${theme.fg("muted", `Error details${expandHintSuffix(context)}`)}`);
+		}
 		return expanded ? new LimitedText(`Subagent · details unavailable\n${fallback}`)
 				: new CompactText(`Subagent · details unavailable\n${oneLine(fallback, 240)}${fallback.includes("display clipped") ? "\n[display clipped]" : ""}`);
 	}
@@ -615,7 +662,9 @@ function renderSingleExpanded(
 	let header = `${theme.fg("toolTitle", theme.bold(oneLine(toolLabel, 64)))} ${theme.fg("accent", formatResultLabel(r))} · ${icon}${theme.fg("muted", ` (${r.agentSource}, ${delegationMode}, ${terminalMode})`)}`;
 	if (error && r.stopReason) header += ` ${theme.fg("error", `[${oneLine(r.stopReason, 64)}]`)}`;
 	container.addChild(new Text(header, 0, 0));
-	if (error && r.errorMessage) {
+	const failed = error && r.stopReason !== "aborted";
+	if (failed) appendChildFailure(container, r, theme);
+	else if (error && r.errorMessage) {
 		container.addChild(new Text(theme.fg("error", `Error: ${safeUiText(r.errorMessage)}`), 0, 0));
 	}
 
@@ -628,7 +677,7 @@ function renderSingleExpanded(
 	container.addChild(new Spacer(1));
 	container.addChild(new Text(theme.fg("muted", "─── Output ───"), 0, 0));
 	if (displayItems.length === 0 && !finalOutput) {
-		const summary = getResultSummaryText(r);
+		const summary = failed ? "(no completed assistant response)" : getResultSummaryText(r);
 		container.addChild(new Text(theme.fg("muted", safeUiText(summary)), 0, 0));
 	} else {
 		for (const item of displayItems) {
@@ -642,7 +691,7 @@ function renderSingleExpanded(
 		} else container.addChild(new Text(theme.fg("muted", "(no completed assistant response)"), 0, 0));
 	}
 
-	if (r.stderr) container.addChild(new Text(theme.fg("dim", `Diagnostics: ${safeUiText(r.stderr.slice(0, 4096))}${r.stderr.length > 4096 ? "\n[display clipped]" : ""}`), 0, 0));
+	if (!failed && r.stderr) container.addChild(new Text(theme.fg("dim", `Diagnostics: ${safeUiText(r.stderr.slice(0, 4096))}${r.stderr.length > 4096 ? "\n[display clipped]" : ""}`), 0, 0));
 
 	// Usage
 	const usageStr = formatUsage(r.usage, r.model);
@@ -756,6 +805,9 @@ function renderParallelExpanded(
 
 		container.addChild(new Spacer(1));
 		container.addChild(new Text(`${theme.fg("muted", "─── ")}${theme.fg("accent", formatResultLabel(r))} ${rIcon}`, 0, 0));
+		const error = isResultError(r);
+		const failed = error && r.stopReason !== "aborted";
+		if (failed) appendChildFailure(container, r, theme);
 		container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", safeUiText(r.task)), 0, 0));
 
 		for (const item of displayItems) {
@@ -768,12 +820,12 @@ function renderParallelExpanded(
 			container.addChild(new Spacer(1));
 			container.addChild(new Markdown(safeUiText(finalOutput.trim()), 0, 0, mdTheme));
 		}
-		if (isResultError(r)) {
+		if (error && !failed) {
 			container.addChild(new Spacer(1));
 			container.addChild(new Text(theme.fg("error", safeUiText(getResultSummaryText(r))), 0, 0));
 		}
 
-		if (r.stderr) container.addChild(new Text(theme.fg("dim", `Diagnostics: ${safeUiText(r.stderr.slice(0, 4096))}${r.stderr.length > 4096 ? "\n[display clipped]" : ""}`), 0, 0));
+		if (!failed && r.stderr) container.addChild(new Text(theme.fg("dim", `Diagnostics: ${safeUiText(r.stderr.slice(0, 4096))}${r.stderr.length > 4096 ? "\n[display clipped]" : ""}`), 0, 0));
 		container.addChild(new Text(theme.fg("dim", `Source: ${r.agentSource}`), 0, 0));
 		const taskUsage = formatUsage(r.usage, r.model);
 		if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));

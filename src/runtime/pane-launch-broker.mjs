@@ -457,6 +457,9 @@ function intent(value) {
   const transportKeys = tmuxControlV3 ? ["transport", "transportGatePath", "transportGateDigest"] : [];
   const tmuxNewWindow = value.terminalMode === "tmux-pane" && value.placement === "tmux-new-window";
   const herdrAutoTab = value.terminalMode === "herdr-pane" && value.placement === "herdr-new-tab";
+  // Older Core launch records have no presentation hint. Keep them recoverable.
+  const coreTab = value.terminalMode === "herdr-core" && Object.hasOwn(value, "tabLabel");
+  if (coreTab) baseKeys.push("tabLabel");
   const validHerdrTabLabel = (label) => {
     if (typeof value.runId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value.runId)
       || typeof label !== "string" || Buffer.byteLength(label, "utf8") > 128) return false;
@@ -466,7 +469,7 @@ function intent(value) {
   const expected = hasLayout ? [...baseKeys, ...layoutKeys, ...(tmuxNewWindow ? ["windowLabel"] : []), ...(herdrAutoTab ? ["tabLabel"] : []), ...(requiresControl ? ["control"] : []), ...transportKeys] : [...baseKeys, ...transportKeys];
   if (!exact(value, expected) || hasLayout && !layoutKeys.every((key) => Object.hasOwn(value, key))
     || tmuxNewWindow && !isValidTmuxWindowLabel(value.windowLabel, value.runId)
-    || herdrAutoTab && !validHerdrTabLabel(value.tabLabel)
+    || (herdrAutoTab || coreTab) && !validHerdrTabLabel(value.tabLabel)
     || value.terminalMode === "herdr-pane" && hasLayout && typeof value.workingDirectory !== "string"
     || value.terminalMode === "cmux-pane" && (!hasLayout || requiresControl && !control(value.control))
     || tmuxControlV3 && (value.transport !== "tmux-control-v1" || !artifactPathEquals(value.transportGatePath, "transport-gate.json") || typeof value.transportGateDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.transportGateDigest))) return null;
@@ -1134,9 +1137,10 @@ async function allocateCore(i) {
   const argv = ["/bin/bash", "--noprofile", "--norc", "-p", "-c", bootstrap, "pi-subagent-core", wrapper, i.runtimePath, i.brokerEntrypoint,
     "--verify-core-gate", "--run-dir", runDir, "--nonce", i.brokerNonce, "--runtime", i.runtimePath,
     "--runtime-interpreter", i.runtimeInterpreterPath, "--backend", i.backendPath, "--wrapper", wrapper];
+  const role = i.tabLabel?.slice(`pi-subagent:${i.runId}:`.length);
   const native = await allocateHerdrCoreTerminal(i.source, i.parentPid, argv, i.workingDirectory, {
     ...HERDR_DIRECT_STARTUP_ENV, PATH: commandEnv.PATH, HOME: commandEnv.HOME, TMPDIR: commandEnv.TMPDIR,
-  });
+  }, role);
   return { mode: "herdr-core", ...native };
 }
 

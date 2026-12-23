@@ -1174,7 +1174,7 @@ type LayoutHerdrLaunchIntentV2 = LaunchIntentV2Base & { terminalMode: "herdr-pan
 	| Extract<LayoutPlacementRequestV2, { placement: "herdr-split" }>
 	| (Extract<LayoutPlacementRequestV2, { placement: "herdr-new-tab" }> & { tabLabel: string })
 );
-type HerdrCoreLaunchIntentV2 = LaunchIntentV2Base & { terminalMode: "herdr-core"; source: HerdrCoreSource; workingDirectory: string };
+type HerdrCoreLaunchIntentV2 = LaunchIntentV2Base & { terminalMode: "herdr-core"; source: HerdrCoreSource; workingDirectory: string; tabLabel?: string };
 /** Legacy cmux records without control are diagnostic-only and never production mutation authority. */
 export type LaunchIntentV2 = HerdrCoreLaunchIntentV2 | LegacyCmuxLaunchIntentV2 | LegacyTmuxLaunchIntentV2 | HerdrLaunchIntentV2 | LayoutCmuxLaunchIntentV2 | LayoutTmuxLaunchIntentV2 | LayoutHerdrLaunchIntentV2;
 export interface BrokerClaimV2 { version: 2; runId: string; brokerNonce: string; pid: number; brokerStartedAt?: number; claimedAt: number }
@@ -1381,7 +1381,8 @@ export function parseLaunchIntentV2(value: unknown, expectedRunId?: string, runD
 	if (typeof value.brokerNonce !== "string" || !/^[A-Za-z0-9_-]{32,256}$/.test(value.brokerNonce) || !executionPaths.every((field) => typeof field === "string" && field.length > 0 && path.isAbsolute(field))) return null;
 	if (value.terminalMode === "herdr-core") {
 		return typeof value.workingDirectory === "string" && isHerdrCoreSource(value.source)
-			&& hasOnlyOptionalKeys(value, legacyIntentKeys.filter((key) => key !== "parentRunId"), ["parentRunId"]) ? value as LaunchIntentV2 : null;
+			&& (!Object.hasOwn(value, "tabLabel") || isValidHerdrTabLabel(value.tabLabel, value.runId))
+			&& hasOnlyOptionalKeys(value, legacyIntentKeys.filter((key) => key !== "parentRunId"), ["parentRunId", "tabLabel"]) ? value as LaunchIntentV2 : null;
 	}
 	const sourceIsValid = value.terminalMode === "cmux-pane" ? isCmuxSource(value.source)
 		: value.terminalMode === "tmux-pane" ? isTmuxSource(value.source)

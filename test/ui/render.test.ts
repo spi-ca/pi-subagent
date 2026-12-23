@@ -171,7 +171,7 @@ describe("background action rendering", () => {
 			kind: "subagent.background-job", version: 1, event: "cancellation-requested",
 			job: { jobId, status: "cancelling", startedAt: 1, omittedBytes: 0 },
 		};
-		assert.match(renderResult({ content: [{ type: "text", text: "raw" }], details: cancellation }, false, theme).render(160).join("\n"), /job .* · – cancelling \(requested\)/);
+		assert.match(renderResult({ content: [{ type: "text", text: "raw" }], details: cancellation }, false, theme).render(160).join("\n"), /job .* · – cancellation requested/);
 
 		const failed = {
 			kind: "subagent.background-job", version: 1, event: "status",
@@ -221,16 +221,24 @@ describe("background action rendering", () => {
 		}
 	});
 
-	test("shows sanitized exact-status retained output in both card states and honestly clips large lists", () => {
+	test("summarizes failed exact status and keeps retained output accessible in the expanded card", () => {
 		const jobId = "12345678-1234-4123-8123-123456789abc";
 		const status = {
 			kind: "subagent.background-job", version: 1, event: "status",
 			job: { jobId, status: "failed", startedAt: 1, completedAt: 2, errorReason: "failed", output: "retained body", omittedBytes: 7 },
 		};
-		for (const expanded of [false, true]) {
-			const text = renderResult({ content: [{ type: "text", text: "model status remains separate" }], details: status }, expanded, theme).render(160).join("\n");
-			assert.match(text, /retained body[\s\S]*7 B not retained/);
-		}
+		const response = { content: [{ type: "text", text: "model status remains separate" }], details: status };
+		const compact = renderResult(response, false, theme).render(160).join("\n");
+		assert.match(compact, /✗ failed[\s\S]*Retained failure details[\s\S]*7 B not retained/);
+		assert.doesNotMatch(compact, /retained body|model status remains separate/);
+		const expanded = renderResult(response, true, theme).render(160).join("\n");
+		assert.match(expanded, /retained body[\s\S]*7 B not retained/);
+		assert.ok(expanded.includes(`/subagent-result ${jobId}`));
+		assert.doesNotMatch(expanded, /model status remains separate/);
+	});
+
+	test("honestly clips large lists and preserves cancellation-specific output", () => {
+		const jobId = "12345678-1234-4123-8123-123456789abc";
 		const listed = {
 			kind: "subagent.background-job", version: 1, event: "status-list", omittedJobCount: 3,
 			jobs: [{ jobId, status: "completed", startedAt: 1, completedAt: 2, omittedBytes: 0 }],
@@ -248,6 +256,41 @@ describe("background action rendering", () => {
 });
 
 describe("foreground expansion hints and restored fallbacks", () => {
+	test("summarizes a thrown child failure and expands to existing error text without tool details", () => {
+		const raw = "Subagent error (child-execution). Agent error:\n\n\x1b]8;;https://example.test\x07Provider denied access\x1b]8;;\x07\u202e\nadditional diagnostic";
+		const response = { content: [{ type: "text", text: raw }] };
+		const options = { isError: true, keyText: () => "alt+shift+x" };
+		const compact = renderResult(response, false, theme, options).render(120).join("\n");
+		assert.match(compact, /Subagent · ✗ failed[\s\S]*Provider denied access[\s\S]*Alt\+Shift\+X to expand/);
+		assert.doesNotMatch(compact, /Agent error:|additional diagnostic|\x1b|\u202e|example.test/);
+		const expanded = renderResult(response, true, theme, options).render(120).join("\n");
+		assert.match(expanded, /Retained error details:[\s\S]*additional diagnostic/);
+		assert.doesNotMatch(expanded, /\x1b|\u202e|example.test|\/subagent-result/);
+		assert.equal(response.content[0]!.text, raw);
+		for (const context of [{ isError: false }, { isError: true, isPartial: true }]) {
+			assert.doesNotMatch(renderResult(response, false, theme, context).render(120).join("\n"), /✗ failed/);
+		}
+
+		const cancelled = { content: [{ type: "text", text: "Subagent error (cancellation). Foreground subagent invocation was canceled." }] };
+		const cancelledText = renderResult(cancelled, false, theme, options).render(120).join("\n");
+		assert.match(cancelledText, /was canceled/);
+		assert.doesNotMatch(cancelledText, /✗ failed|Error details/);
+	});
+
+	test("shows only a short reason in failed pane summaries and existing diagnostics on expansion", () => {
+		const failed = result({ agent: "worker", exitCode: 1, errorMessage: "\x1b[31mProvider denied access\x1b[0m\nerror context", stderr: "retained stderr\nprivate local detail" });
+		const absent = result({ agent: "scout", exitCode: 7, messages: [{ role: "assistant", content: [{ type: "text", text: "previous assistant text" }] }] as SingleResult["messages"] });
+		for (const [mode, results] of [["single", [failed]], ["parallel", [failed, absent]]] as const) {
+			const value = { ...details("parallel", [...results]), mode, terminalMode: "tmux-pane" as const };
+			const compact = renderText(value, false);
+			assert.match(compact, /worker · ✗ failed[\s\S]*Provider denied access/);
+			assert.doesNotMatch(compact, /error context|retained stderr|private local detail|previous assistant text/);
+			if (mode === "parallel") assert.match(compact, /No failure reason retained \(exit 7\)/);
+			const expanded = renderText(value, true);
+			assert.match(expanded, /Error: Provider denied access\nerror context\nDiagnostics: retained stderr\nprivate local detail/);
+		}
+	});
+
 	test("uses the configured binding as one muted tool-display-style hint only when parallel expansion adds detail", () => {
 		const short = renderText(details("parallel", [result({ agent: "short", exitCode: 0 })]), false);
 		assert.match(short, /to expand/, "expanded metadata is available even with short output");

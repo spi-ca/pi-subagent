@@ -555,3 +555,32 @@ test("native screen overlay uses Pi keys, clips wide cells and ignores input aft
     view.dispose();
   } } as never, "Snapshot", "한😀\x1b]52;c;secret\x07\u202e\n" + "task\n".repeat(15), async () => { reads++; return "fresh"; });
 });
+
+test("subagent picker frames Pi selection, fills every cell and retains selection across resize", async () => {
+  const { selectSubagent } = await import("../../src/ui/screen-preview");
+  const labels = Array.from({ length: 20 }, (_, i) => `검토😀 ${i}`);
+  const terminal = { rows: 20 };
+  let selected: string | undefined;
+  let expanded = false;
+  await selectSubagent({ getToolsExpanded: () => expanded, setToolsExpanded: (value: boolean) => { expanded = value; },
+    custom: async (factory: any, options: any) => {
+    assert.deepEqual(options.blocked, { kind: "question", message: "Subagents" });
+    const keys = { matches: (data: string, binding: string) => data === "\x0f" && binding === "app.tools.expand" };
+    const view = factory({ terminal, requestRender() {} }, theme, keys, (value: string) => { selected = value; });
+    view.handleInput("\x0f");
+    assert.equal(expanded, true);
+    bounded(view, 15);
+    view.handleInput("\x1b[B");
+    terminal.rows = 8;
+    for (const width of [6, 17, 76, 120]) {
+      const rows: string[] = view.render(width).map(plain);
+      assert.ok(rows.length <= 7);
+      assert.match(rows[0], /^╭.*╮$/);
+      assert.match(rows.at(-1)!, /^╰.*╯$/);
+      for (const row of rows) assert.equal(visibleWidth(row), width);
+      for (const row of rows.slice(1, -1)) assert.match(row, /^│ .* │$/);
+    }
+    view.handleInput("\r");
+  } } as never, "Subagents", labels);
+  assert.equal(selected, labels[1]);
+});

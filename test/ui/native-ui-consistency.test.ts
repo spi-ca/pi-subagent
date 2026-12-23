@@ -371,7 +371,7 @@ test("background lists retain critical clipping/retention notices and distinguis
   const component = renderResult({ content: [], details: { kind: "subagent.background-job", version: 1, event: "status-list", jobs } }, false, theme, { durationMs: 1 });
   bounded(component); assert.match(text(component), /1 failed · 5 jobs omitted/); assert.match(text(component), /display clipped.*512 B not retained/);
   const cancelled = renderResult({ content: [], details: { kind: "subagent.background-job", version: 1, event: "cancellation-requested", job: { jobId: id, status: "cancelling", startedAt: 1, omittedBytes: 0 } } }, false, theme);
-  assert.match(text(cancelled), /– cancelling \(requested\)/); assert.doesNotMatch(text(cancelled), /– cancelled/);
+  assert.match(text(cancelled), /– cancellation requested/); assert.doesNotMatch(text(cancelled), /– cancelled/);
 });
 
 test("report aggregates share item/row limits, keep kind nonterminal and preserve immutable model wrappers", () => {

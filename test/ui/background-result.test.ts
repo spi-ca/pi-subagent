@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { MAX_SUBAGENT_BACKGROUND_OUTPUT_BYTES } from "../../src/core/subagent-limits";
-import { formatStoredBackgroundToolText, truncateBackgroundText } from "../../src/core/subagent-config";
+import { createBackgroundJobRecord, formatStoredBackgroundToolText, truncateBackgroundText } from "../../src/core/subagent-config";
+import { buildBackgroundJobResultNotification } from "../../src/core/background-job-details";
 import { createBackgroundResultRenderer, parseBackgroundResultMessage, renderBackgroundResult } from "../../src/ui/background-result";
 
 const theme = {
@@ -171,6 +172,66 @@ describe("background result envelope parser", () => {
 });
 
 describe("background result renderer", () => {
+  test("summarizes a failed job in one reason and makes retained details reachable after expansion", () => {
+    const output = "Subagent error (child-execution). Agent error:\n\n\x1b[31mProvider denied access\x1b[0m\u202e\nadditional diagnostic\nprivate local detail";
+    const job = createBackgroundJobRecord({
+      id: metadata.jobId, mode: "single", status: "failed", startedAt: 1, completedAt: 2,
+      result: { isError: true, content: [{ type: "text", text: output }] },
+    });
+    const value = buildBackgroundJobResultNotification(job);
+    const renderer = createBackgroundResultRenderer();
+    const card = renderer(value, { expanded: false, outputPad: 0, ...configuredBindings }, theme as never);
+    const compact = card.render(100).join("\n");
+    assert.match(compact, /✗ failed[\s\S]*Summary: Provider denied access[\s\S]*Retained failure details · Ctrl\+O to expand/);
+    assert.doesNotMatch(compact, /Agent error:|additional diagnostic|private local detail|\x1b|\u202e/);
+    assert.equal(card.handleMouse({ type: "click", button: "left" })?.handled, true);
+    const expanded = card.render(100).join("\n");
+    assert.match(expanded, /Retained failure details:[\s\S]*additional diagnostic/);
+    assert.ok(expanded.includes(`/subagent-result ${job.id}`));
+    assert.doesNotMatch(expanded, /\x1b|\u202e/);
+    assert.equal(parseBackgroundResultMessage(value)?.output, output);
+  });
+
+  test("keeps a clipped failure preview compact without inventing an unbound key", () => {
+    const job = createBackgroundJobRecord({
+      id: metadata.jobId, mode: "single", status: "failed", startedAt: 1, completedAt: 2,
+      error: `${"x".repeat(160)}\nexpanded only`,
+    });
+    const box = renderBackgroundResult(buildBackgroundJobResultNotification(job), { expanded: false, outputPad: 0, keyText: () => "" }, theme as never);
+    const lines = box.render(30);
+    const text = lines.join("\n");
+    assert.match(text, /\[display clipped\]/);
+    assert.match(text, /Retained failure details/);
+    assert.doesNotMatch(text, /to expand|expanded only/);
+    assert.ok(lines.length <= 5);
+    assert.ok(lines.every(line => visibleWidth(line) <= 30));
+  });
+
+  test("keeps the retained-result command reachable and unique when failed output clips", () => {
+    const job = createBackgroundJobRecord({
+      id: metadata.jobId, mode: "single", status: "failed", startedAt: 1, completedAt: 2,
+      error: "cause\n" + "x".repeat(20_000),
+    });
+    const lines = rendered(buildBackgroundJobResultNotification(job), true, 80);
+    const text = lines.join("\n");
+    assert.match(text, /display clipped/);
+    assert.match(text, /\d+ B not retained/);
+    assert.equal((text.match(/\/subagent-result/g) ?? []).length, 1);
+    assert.ok(text.includes(`/subagent-result ${job.id}`));
+    assert.ok(lines.length <= 96);
+  });
+
+  test("does not offer failure details for empty failed or cancelled notifications", () => {
+    const base = { id: metadata.jobId, mode: "single", startedAt: 1, completedAt: 2 } as const;
+    for (const expanded of [false, true]) {
+      const failed = buildBackgroundJobResultNotification(createBackgroundJobRecord({ ...base, status: "failed" }));
+      const cancelled = buildBackgroundJobResultNotification(createBackgroundJobRecord({ ...base, status: "cancelled", error: "not rendered after cancellation" }));
+      assert.match(rendered(failed, expanded).join("\n"), /✗ failed[\s\S]*no failure details retained/);
+      assert.match(rendered(cancelled, expanded).join("\n"), /– cancelled[\s\S]*no output/);
+      for (const value of [failed, cancelled]) assert.doesNotMatch(rendered(value, expanded).join("\n"), /not rendered after cancellation|\/subagent-result|to expand/);
+    }
+  });
+
   test("renders bounded sanitized output in compact status, with ID, duration, padding, and width", () => {
     const lines = rendered(message("  \u001b[31mFirst\u001b[0m meaningful line\nsecond"), false, 100, 2);
     const text = lines.join("\n");

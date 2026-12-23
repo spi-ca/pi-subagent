@@ -1,6 +1,7 @@
 import { MAX_SUBAGENT_BACKGROUND_OUTPUT_BYTES } from "../core/subagent-limits.js";
 import { durationText, stateText } from "./native-ui.js";
 import { expandHintSuffix, type ExpandKeybindings } from "./expand-hint.js";
+import { failureSummary } from "./failure-summary.js";
 import { createMessageDisplayRenderer, type MessageDisplayRenderer, type MessageDisplayRendererOptions, type MessageDisplayTheme, type RenderMessage, type RenderLines, type RenderFooter } from "./custom-message-display.js";
 
 const BACKGROUND_RESULT_HEADER = "Background subagent job ";
@@ -270,7 +271,7 @@ function compactLines(
   omittedBytes: number,
   theme: Parameters<typeof expandedLines>[3],
   previewLines: number,
-  bindings: ExpandKeybindings,
+  clippingHint: string,
 ): RenderLines {
   const display = boundedDisplayText(body, MAX_COMPACT_BYTES, previewLines);
   const sanitizedBody = sanitizeTerminalText(body);
@@ -287,7 +288,7 @@ function compactLines(
     footers,
     compactBody: {
       firstLineIndex: 1, previewLines, totalLines, partialLastLine,
-      formatNotice: () => theme.fg("muted", `[display clipped]${expandHintSuffix(bindings)}`),
+      formatNotice: () => theme.fg("muted", clippingHint),
     },
   };
 }
@@ -326,6 +327,22 @@ function buildRenderLines(
     statusColor(metadata.status),
     theme.bold(`job ${expanded ? metadata.jobId : compactJobId(metadata.jobId)} · ${stateText(metadata.status)} · Job elapsed: ${formatDuration(metadata.startedAt, metadata.completedAt)}`),
   );
+  if (metadata.status === "failed") {
+    const body = currentOutput.body;
+    if (body === "") {
+      return expandedLines(header, undefined, { lines: ["(no failure details retained)"], clipped: false }, theme, undefined, omittedBytes);
+    }
+    if (expanded) {
+      const lines = expandedLines(header, "Retained failure details:", boundedDisplayText(body, MAX_EXPANDED_BYTES), theme, undefined, omittedBytes);
+      lines.footers.push({ text: theme.fg("muted", `/subagent-result ${metadata.jobId}`), compactText: "…" });
+      return lines;
+    }
+    const preview = failureSummary(body);
+    const summary = preview ? `Summary: ${preview}` : "(no failure summary in preview)";
+    const compact = compactLines(header, summary, omittedBytes, theme, 2, "[display clipped]");
+    compact.footers.push({ text: theme.fg("muted", `Retained failure details${expandHintSuffix(bindings)}`), compactText: "…" });
+    return compact;
+  }
   return currentOutput.body === ""
     ? {
       lines: [
@@ -338,7 +355,7 @@ function buildRenderLines(
     }
     : expanded
       ? expandedLines(header, undefined, boundedDisplayText(currentOutput.body, MAX_EXPANDED_BYTES), theme, metadata.jobId, omittedBytes)
-      : compactLines(header, currentOutput.body, omittedBytes, theme, previewLines, bindings);
+      : compactLines(header, currentOutput.body, omittedBytes, theme, previewLines, `[display clipped]${expandHintSuffix(bindings)}`);
 }
 
 /** Session-owned custom-message state and layout are shared with parent reports. */

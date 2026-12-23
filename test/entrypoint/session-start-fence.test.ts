@@ -157,9 +157,10 @@ const { default: registerPiSubagent } = await import("../../index");
 type Tool = { name?: string; execute?: (...args: any[]) => Promise<any>; renderResult?: (...args: any[]) => unknown };
 type SessionContext = {
   cwd: string;
+  mode?: "tui";
   hasUI: boolean;
   isIdle: () => boolean;
-  ui: { notify: () => void; confirm: () => Promise<false>; setStatus: (key: string, value: string | undefined) => void; setWidget?: (key: string, value: unknown) => void };
+  ui: { notify: (message: string, type?: string) => void; confirm: () => Promise<false>; setStatus: (key: string, value: string | undefined) => void; setWidget?: (key: string, value: unknown) => void };
   sessionManager: { getSessionId: () => string; getSessionFile: () => undefined };
 };
 
@@ -642,12 +643,17 @@ describe("session-start background completion fence", () => {
     let configDir: string | undefined;
     let sessionShutdown: ((...args: any[]) => Promise<unknown>) | undefined;
     let resolveCancelledRunStarted!: () => void;
+    let allowCancelledRunToSettle!: () => void;
     let resolveCancelledDelivery!: () => void;
     let resolveFreshRunStarted!: () => void;
     const cancelledRunStarted = new Promise<void>((resolve) => { resolveCancelledRunStarted = resolve; });
+    const cancelledRunCanSettle = new Promise<void>((resolve) => { allowCancelledRunToSettle = resolve; });
     const cancelledDelivery = new Promise<void>((resolve) => { resolveCancelledDelivery = resolve; });
     const freshRunStarted = new Promise<void>((resolve) => { resolveFreshRunStarted = resolve; });
     const runnerTasks: string[] = [];
+    const notifications: Array<[string, string | undefined]> = [];
+    const deliveries: Array<{ content: string; options: unknown }> = [];
+    let footer: string | undefined;
 
     try {
       configDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-subagent-background-cancel-"));
@@ -662,6 +668,7 @@ describe("session-start background completion fence", () => {
         if (options.task === "cancel-me") {
           resolveCancelledRunStarted();
           await new Promise<void>((resolve) => options.signal?.addEventListener("abort", () => resolve(), { once: true }));
+          await cancelledRunCanSettle;
           return { ...successfulResult(options), exitCode: 1, stderr: "cancelled" };
         }
         assert.equal(options.task, "fresh");
@@ -673,9 +680,14 @@ describe("session-start background completion fence", () => {
       let subagentTool: Tool | undefined;
       const context: SessionContext = {
         cwd: configDir,
-        hasUI: false,
+        mode: "tui",
+        hasUI: true,
         isIdle: () => true,
-        ui: { notify: () => undefined, confirm: async () => false, setStatus: () => undefined },
+        ui: {
+          notify: (message, type) => { notifications.push([message, type]); },
+          confirm: async () => false,
+          setStatus: (key, value) => { if (key === "pi-subagent-runs") footer = value; },
+        },
         sessionManager: { getSessionId: () => "cancel", getSessionFile: () => undefined },
       };
       registerPiSubagent({
@@ -686,8 +698,11 @@ describe("session-start background completion fence", () => {
         registerTool: (tool: Tool) => { if (tool.name === "subagent") subagentTool = tool; },
         on: (event: string, handler: (...args: any[]) => Promise<unknown>) => handlers.set(event, handler),
         events: { emit: () => undefined },
-        sendMessage: (message: { details?: { status?: string } }) => {
-          if (message.details?.status === "cancelled") resolveCancelledDelivery();
+        sendMessage: (message: { content: string; details?: { status?: string } }, options: unknown) => {
+          if (message.details?.status === "cancelled") {
+            deliveries.push({ content: message.content, options });
+            resolveCancelledDelivery();
+          }
         },
         getAllTools: () => [],
         getCommands: () => [],
@@ -705,20 +720,35 @@ describe("session-start background completion fence", () => {
       await withinDeadline(cancelledRunStarted, "the cancellable runner to start");
       const cancellation = await subagentTool.execute!("cancel-exact", { action: "cancel", id: jobId }, new AbortController().signal, undefined, context);
       assert.match(cancellation.content[0]?.text ?? "", new RegExp(`Requested cancellation for background subagent job ${jobId}\\.`));
+      assert.equal(cancellation.details?.event, "cancellation-requested");
+      assert.equal(cancellation.details?.job.status, "cancelling");
+      assert.equal(footer, "subagents: –1 cancelling");
+      assert.deepEqual(notifications, []);
+      assert.deepEqual(deliveries, []);
 
       await assert.rejects(
         () => subagentTool!.execute!("fresh-too-early", { agent: "worker", task: "fresh", background: true }, new AbortController().signal, undefined, context),
         /1 background job\(s\) are already running or cancelling/,
       );
+      allowCancelledRunToSettle();
       await withinDeadline(cancelledDelivery, "the cancelled job to settle");
+      assert.equal(footer, "subagents: –1 cancelled");
+      assert.deepEqual(notifications, [[`Background subagent job ${jobId} · – cancelled`, "info"]]);
+      assert.deepEqual(deliveries, [{ content: `Background subagent job ${jobId} cancelled.`, options: { triggerTurn: true, deliverAs: "steer" } }]);
+      assert.equal(cancellation.details?.job.status, "cancelling", "the original ACK remains a request snapshot");
       const terminal = await subagentTool.execute!("cancel-status", { action: "status", id: jobId }, new AbortController().signal, undefined, context);
       assert.match(terminal.content[0]?.text ?? "", /status: cancelled/);
+      const repeated = await subagentTool.execute!("cancel-again", { action: "cancel", id: jobId }, new AbortController().signal, undefined, context);
+      assert.equal(repeated.details?.event, "already-terminal");
+      assert.equal(notifications.length, 1);
+      assert.equal(deliveries.length, 1);
 
       const fresh = await subagentTool.execute!("fresh-after-settlement", { agent: "worker", task: "fresh", background: true }, new AbortController().signal, undefined, context);
       assert.equal(fresh.isError, undefined);
       await withinDeadline(freshRunStarted, "the fresh runner to start");
       assert.deepEqual(runnerTasks, ["cancel-me", "fresh"]);
     } finally {
+      allowCancelledRunToSettle();
       runAgentForTest = defaultRunAgentForTest;
       if (sessionShutdown && configDir) await sessionShutdown({}, {
         cwd: configDir, hasUI: false, isIdle: () => true,

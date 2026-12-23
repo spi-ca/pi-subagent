@@ -100,13 +100,21 @@ export function formatBoundedForegroundThrownError(
   return `[Subagent error omitted: fixed ${budget}-byte/${maxLines}-line model-visible output budget exhausted; content is unavailable from this thrown error.]`;
 }
 
+// A previous assistant turn is not a diagnostic for a later silent failure.
+export function resultSummary(result: SingleResult): string {
+  if (isResultError(result) && result.stopReason !== "aborted" && !result.errorMessage?.trim() && !result.stderr?.trim()) {
+    return `No failure reason retained (exit ${result.exitCode}).`;
+  }
+  return getResultSummaryText(result);
+}
+
 export function formatBoundedForegroundResultSummary(
   result: SingleResult,
   budget = MAX_FOREGROUND_MODEL_VISIBLE_OUTPUT_BYTES,
   destination: ForegroundOutputDestination = "tool-result",
   maxLines = MAX_FOREGROUND_MODEL_VISIBLE_OUTPUT_LINES,
 ): string {
-  const summary = getResultSummaryText(result);
+  const summary = resultSummary(result);
   if (byteLength(summary) <= budget && lineCount(summary) <= maxLines) return summary;
   return `[Agent output omitted: ${byteLength(summary)} UTF-8 bytes or ${lineCount(summary)} lines exceeds the fixed ${budget}-byte/${maxLines}-line model-visible output budget; ${retainedLocation(destination)}.]`;
 }
@@ -165,7 +173,7 @@ export function formatBoundedForegroundRecordEnvelope(
 function foregroundResultRecords(results: ReadonlyArray<SingleResult>): Array<{ identifier: string; body: string }> {
   return results.map((result) => ({
     identifier: result.agent,
-    body: `${resultStatus(result)}: ${getResultSummaryText(result)}`,
+    body: `${resultStatus(result)}: ${resultSummary(result)}`,
   }));
 }
 

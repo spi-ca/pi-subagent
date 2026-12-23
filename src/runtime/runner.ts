@@ -6959,6 +6959,7 @@ async function runAgentInInteractivePane(options: RunAgentInInteractivePaneOptio
         ...(request ? { layout: request.layout, placement: request.placement, container: request.container } : {}),
         ...(backend.mode === "tmux-pane" && request.placement === "tmux-new-window" ? { windowLabel: buildTmuxWindowLabel(result.agent, runId) } : {}),
         ...(backend.mode === "herdr-pane" && request.placement === "herdr-new-tab" ? { tabLabel: buildHerdrTabLabel(result.agent, runId) } : {}),
+        ...(backend.mode === "herdr-core" ? { tabLabel: buildHerdrTabLabel(result.agent.replace(/^[^a-z0-9]+/i, ""), runId) } : {}),
         ...(backend.mode === "cmux-pane" ? { control: cmuxControlTransport } : tmuxControlV3 ? {
           transport: "tmux-control-v1", transportGatePath: runPaths.transportGatePath, transportGateDigest,
         } : {}),

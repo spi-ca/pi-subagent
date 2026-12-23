@@ -4,7 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { createHash, randomUUID } from "node:crypto";
 
 const MAX_LINE = 256 * 1024;
 const own = (value, key) => Object.hasOwn(value, key);
@@ -171,16 +172,66 @@ export async function resolveHerdrCoreSource(env = process.env, callerPid = proc
   } catch { return null; }
 }
 
-export async function allocateHerdrCoreTerminal(source, callerPid, argv, cwd, env) {
+// Serialize only the list/run pair for competing brokers. Labels are display
+// hints, never terminal authority. A stale/busy lock must not block a launch.
+async function reserveTab(source, space, role) {
+  const title = role[0].toUpperCase() + role.slice(1, 24);
+  const fallback = { tab: `${title} #${randomUUID().slice(0, 8)}` };
+  const dir = path.dirname(source.socketPath);
+  const key = createHash("sha256").update(JSON.stringify([source.coreId, space, title])).digest("hex").slice(0, 32);
+  let release;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (process.platform === "linux") {
+        // An abstract Unix socket is released by the kernel even after SIGKILL.
+        const server = net.createServer((client) => client.destroy());
+        await new Promise((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(`\0pi-tab-${key}`, resolve);
+        });
+        release = () => server.close();
+      } else {
+        const stat = fs.lstatSync(dir);
+        if (stat.uid !== process.getuid() || (stat.mode & 0o022)) return fallback;
+        const lock = path.join(dir, `.pi-tab-${key}`);
+        fs.mkdirSync(lock, { mode: 0o700 });
+        release = () => { try { fs.rmdirSync(lock); } catch { /* best effort */ } };
+      }
+      break;
+    } catch (error) {
+      if (!["EEXIST", "EADDRINUSE"].includes(error.code) || attempt >= 12) return fallback;
+      await delay(10);
+    }
+  }
+  try {
+    const { terminals } = await coreRequest(source, "terminal.list", { labels: { "herdr.space": space } });
+    const used = new Set(terminals.map((row) => row.labels?.["herdr.tab"]));
+    let tab = title;
+    for (let n = 2; used.has(tab); n++) tab = `${title} #${n}`;
+    return { tab, release };
+  } catch {
+    release();
+    return fallback;
+  }
+}
+
+export async function allocateHerdrCoreTerminal(source, callerPid, argv, cwd, env, role = "agent") {
   const before = await coreRequest(source, "terminal.get", { terminal: source.terminalId });
   const stillManaged = () => hasAncestor(callerPid, source.rootPid, source.rootStartedAt);
   if (!matchesTerminal(before, source) || before.state !== "live" || !stillManaged()) throw new Error("Herdr Core parent is no longer managed");
+  // An unplaced worker can be hidden behind its parent. Inherit only the
+  // verified space, never the parent's tab, popup state or presence labels.
+  const space = before.labels?.["herdr.space"];
+  const placed = typeof space === "string" && space.trim() && Buffer.byteLength(space) <= 256
+    && !/[\x00-\x1f\x7f-\x9f]/.test(space);
+  const reservation = placed ? await reserveTab(source, space, role) : undefined;
   // The Pi ownership/lease protocol also supports promoted children. Keep the
   // real Core parent link, but don't let Core override that ownership transfer.
   const value = await coreRequest(source, "terminal.run", {
     argv, cwd, env, caller: source.terminalId, parent: source.terminalId,
+    ...(reservation ? { labels: { "herdr.space": space, "herdr.tab": reservation.tab, "herdr.title": reservation.tab } } : {}),
     wait: false, no_notify: true, outlive_parent: true, keep: false, rm: true,
-  }, stillManaged);
+  }, stillManaged).finally(() => reservation?.release?.());
   const rootStartedAt = processFacts(value.pid)?.startedAt;
   const target = {
     socketPath: source.socketPath, socketDev: source.socketDev, socketIno: source.socketIno, coreId: source.coreId,
